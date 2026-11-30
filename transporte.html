@@ -994,6 +994,10 @@ function _buildDespachos() {
   const porDocRaw = {}; // docIdRaw → { numMovs:Set }
   Object.values(data.movimientos || {}).forEach(m => {
     if (!m || m.tipo !== 'Salida') return;
+    // Salidas totalmente anuladas: existe un AjusteInventario Positivo que
+    // reversa el stock y la Factura por Despachar queda recalculada. Se
+    // omiten del listado de despachos para transporte/conductor.
+    if (m.anuladoEn) return;
     const docIdRaw = m.documentoId || m.referencia;
     if (!docIdRaw) return;
     if (!porDocRaw[docIdRaw]) porDocRaw[docIdRaw] = { numMovs: new Set() };
@@ -1010,6 +1014,7 @@ function _buildDespachos() {
   const docKeyMeta = {}; // docKey → { docIdRaw, numMov, isLegacyOwner }
   Object.values(data.movimientos || {}).forEach(m => {
     if (!m || m.tipo !== 'Salida') return;
+    if (m.anuladoEn) return;
     const docIdRaw = m.documentoId || m.referencia;
     if (!docIdRaw) return;
     const numMov = m.numeroMovimiento || '';
@@ -1512,7 +1517,7 @@ function _syncSelectAllCheckbox(total) {
 
 // ══ SALIDAS PENDIENTES ══
 function getPendingSalidas() {
-  const salidas = Object.values(data.movimientos).filter(m => m.tipo === 'Salida');
+  const salidas = Object.values(data.movimientos).filter(m => m.tipo === 'Salida' && !m.anuladoEn);
   const byDoc = {};
   salidas.forEach(m => {
     if (!byDoc[m.documentoId]) byDoc[m.documentoId] = { documentoId:m.documentoId, cliente:m.proveedor||'—', fecha:m.fechaDocumento||m.fecha?.slice(0,10)||'', bodega:m.bodega||'', items:[] };

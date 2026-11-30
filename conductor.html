@@ -770,6 +770,9 @@ function _construirDespachos() {
   const porDocRaw = {}; // docIdRaw → { movs:[], numMovs:Set }
   Object.entries(misMovimientos || {}).forEach(([movId, m]) => {
     if (!m || m.tipo !== 'Salida') return;
+    // Salidas totalmente anuladas desaparecen de los despachos del chofer:
+    // la factura ya fue recalculada y el stock reversado por el AjusteInventario.
+    if (m.anuladoEn) return;
     const docIdRaw = m.documentoId || m.referencia || movId;
     if (!porDocRaw[docIdRaw]) porDocRaw[docIdRaw] = { movs: [], numMovs: new Set() };
     porDocRaw[docIdRaw].movs.push({ movId, ...m });
