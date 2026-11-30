@@ -10438,6 +10438,12 @@ function _consolidarPorDocumento(direccion, filtros) {
         const cls = _kxClasificarMov(m);
         if (cls.direccion !== direccion) return;
         if (arrFijas && !arrFijas.includes(m.bodega || '')) return;
+        // Movimientos totalmente anulados: existe un AjusteInventario que los
+        // reversa (+qty para Salida anulada, −qty para Entrada anulada), por lo
+        // que su aporte neto al consolidado del documento es cero. Se ocultan
+        // de Despachos / Recepciones. Siguen visibles en Movimientos, Kardex y
+        // el historial de Ajustes de Movimiento para trazabilidad completa.
+        if (m.anuladoEn) return;
         // Filtros específicos
         if (filtros.bodega && (m.bodega || '') !== filtros.bodega) return;
         if (filtros.doc && !(m.referencia || '').toLowerCase().includes(filtros.doc)) return;
