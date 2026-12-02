@@ -2577,9 +2577,10 @@
             </div>
             <div class="form-group">
                 <label class="form-label">Tipo de Ajuste <span style="color:var(--danger)">*</span></label>
-                <select class="form-select" id="aj-tipo">
+                <select class="form-select" id="aj-tipo" onchange="onAjTipoChange()">
                     <option value="Positivo">➕ Positivo — aumenta stock</option>
                     <option value="Negativo">➖ Negativo — reduce stock</option>
+                    <option value="CambioVencimiento">📅 Cambio de Vencimiento — corrige fecha (no afecta cantidad)</option>
                 </select>
             </div>
         </div>
@@ -2601,7 +2602,7 @@
                 </div>
             </div>
             <div class="form-group">
-                <label class="form-label">Vencimiento</label>
+                <label class="form-label" id="aj-vence-label">Vencimiento</label>
                 <input type="date" class="form-input" id="aj-vence">
             </div>
         </div>
@@ -2612,11 +2613,12 @@
                     <input type="text" class="form-input" id="aj-ubic" placeholder="Ubicación">
                 </div>
             </div>
-            <div class="form-group">
+            <div class="form-group" id="aj-qty-group">
                 <label class="form-label">Cantidad <span style="color:var(--danger)">*</span></label>
                 <input type="number" class="form-input" id="aj-qty" min="0.001" step="any" placeholder="0">
             </div>
         </div>
+        <div id="aj-cambio-info" style="display:none;background:var(--bg3);border:1px solid var(--border);border-radius:6px;padding:10px;margin-bottom:12px"></div>
         <div class="form-group">
             <label class="form-label">Motivo del ajuste <span style="color:var(--danger)">*</span></label>
             <textarea class="form-textarea" id="aj-obs" rows="2" placeholder="Describa el motivo del ajuste..."></textarea>
@@ -4140,6 +4142,9 @@ function calcStock() {
                 stock[key].status = m.status || stock[key].status;
             }
         } else if (m.tipo === 'AjusteInventario') {
+            // CambioVencimiento: no afecta cantidad — se aplica como override
+            // de vence al final del cálculo (ver abajo). No crea líneas nuevas.
+            if (m.ajusteTipo === 'CambioVencimiento') return;
             if (!stock[key]) stock[key] = { sku:m.sku, lote:m.lote, cantidad:0, vence:m.vence, bodega:m.bodega||'', ubicacion:m.ubicacion||'', status:'Aprobado' };
             stock[key].cantidad += parseFloat(m.cantidad)||0;
         } else if (m.tipo === 'CambioEstado') {
@@ -4178,6 +4183,21 @@ function calcStock() {
         const key = matchKey || `${d.sku}|${d.lote}||`;
         if (!stock[key]) stock[key] = { sku:d.sku, lote:d.lote, cantidad:0, vence:'', bodega:'', ubicacion:'', status:'Aprobado' };
         stock[key].cantidad += parseFloat(d.cantidad)||0;
+    });
+    // Override de vencimiento por lote (AjusteInventario · CambioVencimiento).
+    // Un lote físico tiene una sola fecha de vencimiento: el ÚLTIMO
+    // CambioVencimiento registrado para un sku+lote sobreescribe el vence de
+    // TODAS las líneas de stock vivas de ese lote. La historia de movimientos
+    // queda intacta (auditoría inmutable) — solo cambia lo que muestra el stock.
+    const _venceOverrides = {};
+    movsList.forEach(m => {
+        if (m.tipo === 'AjusteInventario' && m.ajusteTipo === 'CambioVencimiento' && m.sku && m.lote && m.vence) {
+            _venceOverrides[`${m.sku}|${m.lote}`] = m.vence;
+        }
+    });
+    Object.values(stock).forEach(s => {
+        const ov = _venceOverrides[`${s.sku}|${s.lote}`];
+        if (ov) s.vence = ov;
     });
     _stockCache = stock; // D4: guardar en caché
     return stock;
@@ -9936,6 +9956,9 @@ function _kxClasificarMov(m) {
         case 'Destrucción':
             return { direccion: 'out', cantidad: qty, badge: 'Destrucción' };
         case 'AjusteInventario':
+            if (m.ajusteTipo === 'CambioVencimiento') {
+                return { direccion: 'info', cantidad: 0, badge: 'Cambio Vence' };
+            }
             return qty >= 0
                 ? { direccion: 'in',  cantidad: qty,        badge: 'Ajuste +' }
                 : { direccion: 'out', cantidad: Math.abs(qty), badge: 'Ajuste −' };
@@ -9953,6 +9976,7 @@ function _kxClasificarMov(m) {
 function _kxBadgeCls(badge) {
     if (badge === 'Entrada' || badge === 'Devolución' || badge === 'Ajuste +') return 'badge-success';
     if (badge === 'Salida'  || badge === 'Destrucción' || badge === 'Ajuste −') return 'badge-danger';
+    if (badge === 'Cambio Vence') return 'badge-purple';
     return 'badge-gray';
 }
 
@@ -10456,14 +10480,19 @@ function _consolidarPorDocumento(direccion, filtros) {
         if (filtros.desde && (!m.fecha || m.fecha.slice(0, 10) < filtros.desde)) return;
         if (filtros.hasta && (!m.fecha || m.fecha.slice(0, 10) > filtros.hasta)) return;
 
-        // Filtro de tipo especial (AjusteInventarioPos / AjusteInventarioNeg)
+        // Filtro de tipo especial (AjusteInventarioPos / AjusteInventarioNeg).
+        // CambioVencimiento no afecta cantidad, por lo que queda fuera tanto
+        // de Recepciones (+) como de Despachos (−).
         if (filtros.tipo) {
             if (filtros.tipo === 'AjusteInventarioPos') {
-                if (m.tipo !== 'AjusteInventario' || (parseFloat(m.cantidad) || 0) < 0) return;
+                if (m.tipo !== 'AjusteInventario' || m.ajusteTipo === 'CambioVencimiento' || (parseFloat(m.cantidad) || 0) < 0) return;
             } else if (filtros.tipo === 'AjusteInventarioNeg') {
-                if (m.tipo !== 'AjusteInventario' || (parseFloat(m.cantidad) || 0) >= 0) return;
+                if (m.tipo !== 'AjusteInventario' || m.ajusteTipo === 'CambioVencimiento' || (parseFloat(m.cantidad) || 0) >= 0) return;
             } else if (m.tipo !== filtros.tipo) return;
         }
+        // Y si no se filtró por tipo, ocultamos CambioVencimiento de estos
+        // consolidados — no son recepciones ni despachos.
+        if (!filtros.tipo && m.tipo === 'AjusteInventario' && m.ajusteTipo === 'CambioVencimiento') return;
 
         // Clave de agrupación: si no hay referencia, agrupa como "SIN-DOCUMENTO — [tipo] — [fecha]"
         const fechaDia = (m.fecha || '').slice(0, 10);
@@ -11892,8 +11921,15 @@ function renderAjustes() {
     if (!tb) return;
     if (!ajustes.length) { tb.innerHTML = '<tr><td colspan="10" class="text-center text-muted" style="padding:24px">Sin ajustes registrados</td></tr>'; return; }
     tb.innerHTML = ajustes.map(([,m]) => {
+        const esCambio = m.ajusteTipo === 'CambioVencimiento';
         const esPos = m.ajusteTipo === 'Positivo';
         const qty = Math.abs(parseFloat(m.cantidad)||0);
+        const badgeHtml = esCambio
+            ? '<span class="badge badge-purple">📅 Cambio Vence</span>'
+            : `<span class="badge ${esPos?'badge-success':'badge-danger'}">${esPos?'➕ Positivo':'➖ Negativo'}</span>`;
+        const valorHtml = esCambio
+            ? `<span style="font-size:11px;color:var(--text2)">${m.venceAnterior||'—'} → <strong style="color:var(--accent2)">${m.vence||'—'}</strong></span>`
+            : `<span style="font-weight:700;color:${esPos?'var(--success)':'var(--danger)'}">${esPos?'+':'−'}${qty}</span>`;
         return `<tr>
             <td style="font-size:11px">${fmtDateTime(m.fecha)}</td>
             <td class="text-mono" style="color:var(--accent2);font-weight:600">${m.sku}</td>
@@ -11901,12 +11937,55 @@ function renderAjustes() {
             <td class="text-mono" style="font-size:11px">${m.lote}</td>
             <td>${m.bodega||'—'}</td>
             <td style="font-size:11px">${m.ubicacion||'—'}</td>
-            <td><span class="badge ${esPos?'badge-success':'badge-danger'}">${esPos?'➕ Positivo':'➖ Negativo'}</span></td>
-            <td style="font-weight:700;color:${esPos?'var(--success)':'var(--danger)'}">${esPos?'+':'−'}${qty}</td>
+            <td>${badgeHtml}</td>
+            <td>${valorHtml}</td>
             <td style="font-size:11px;max-width:160px">${m.observaciones||'—'}</td>
             <td style="font-size:11px;color:var(--text2)">${m.usuario||'—'}</td>
         </tr>`;
     }).join('');
+}
+
+function onAjTipoChange() {
+    const tipo = document.getElementById('aj-tipo')?.value || 'Positivo';
+    const esCambio = tipo === 'CambioVencimiento';
+    const qtyGroup = document.getElementById('aj-qty-group');
+    if (qtyGroup) qtyGroup.style.display = esCambio ? 'none' : '';
+    const venceLabel = document.getElementById('aj-vence-label');
+    if (venceLabel) venceLabel.innerHTML = esCambio
+        ? 'Nuevo Vencimiento <span style="color:var(--danger)">*</span>'
+        : 'Vencimiento';
+    const info = document.getElementById('aj-cambio-info');
+    if (info) info.style.display = esCambio ? '' : 'none';
+    const saveBtn = document.getElementById('btn-save-ajuste');
+    if (saveBtn) saveBtn.textContent = esCambio ? 'Guardar Cambio de Vencimiento' : 'Guardar Ajuste';
+    _refreshCambioVencePreview();
+}
+
+function _refreshCambioVencePreview() {
+    const tipo = document.getElementById('aj-tipo')?.value || 'Positivo';
+    const info = document.getElementById('aj-cambio-info');
+    if (!info || tipo !== 'CambioVencimiento') return;
+    const sku  = (document.getElementById('aj-sku')?.value||'').trim().toUpperCase();
+    const lote = (document.getElementById('aj-lote')?.value||'').trim();
+    if (!sku || !lote) {
+        info.innerHTML = '<span style="color:var(--text3);font-size:12px">Ingrese SKU y lote para ver el stock que se verá afectado.</span>';
+        return;
+    }
+    const stock = calcStock();
+    const rows = Object.values(stock).filter(s => s.sku === sku && s.lote === lote && (parseFloat(s.cantidad)||0) > 0);
+    if (!rows.length) {
+        info.innerHTML = `<span style="color:var(--danger);font-size:12px">⚠️ No hay stock disponible de ${sku} · Lote ${lote}. El cambio de vencimiento solo aplica a productos en stock.</span>`;
+        return;
+    }
+    const total = rows.reduce((a, r) => a + (parseFloat(r.cantidad)||0), 0);
+    const venceActual = rows[0].vence || '—';
+    const ubics = [...new Set(rows.map(r => `${r.bodega||'—'} · ${r.ubicacion||'—'}`))];
+    info.innerHTML = `
+        <div style="font-size:12px;color:var(--text2);line-height:1.5">
+            <div><strong>Vencimiento actual:</strong> <span style="color:var(--text1)">${venceActual}</span></div>
+            <div><strong>Stock afectado:</strong> <span style="color:var(--text1)">${total} ud</span> en ${rows.length} línea(s) de stock</div>
+            <div style="font-size:11px;color:var(--text3);margin-top:4px">${ubics.slice(0, 5).join(' · ')}${ubics.length > 5 ? ` · +${ubics.length - 5} más` : ''}</div>
+        </div>`;
 }
 
 function openAjusteModal() {
@@ -11915,6 +11994,7 @@ function openAjusteModal() {
     const vEl = document.getElementById('aj-vence'); if (vEl) vEl.value = '';
     const qEl = document.getElementById('aj-qty');  if (qEl) qEl.value = '';
     const tEl = document.getElementById('aj-tipo'); if (tEl) tEl.value = 'Positivo';
+    onAjTipoChange();
     const errEl = document.getElementById('ajusteModal-err'); if (errEl) errEl.style.display = 'none';
     const bodSel = document.getElementById('aj-bodega');
     if (bodSel) {
@@ -11943,11 +12023,13 @@ function onAjSKUChange() {
     const descEl = document.getElementById('aj-desc');
     if (descEl) descEl.value = data.productos[sku]?.descripcion || '';
     _refreshAjusteLotes();
+    _refreshCambioVencePreview();
 }
 
 function onAjBodegaChange() {
     _refreshAjusteLotes();
     _refreshAjusteUbicaciones();
+    _refreshCambioVencePreview();
 }
 
 function onAjLoteChange() {
@@ -11962,10 +12044,13 @@ function onAjLoteChange() {
         _refreshAjusteUbicaciones();
         return;
     }
-    // Autocompletar vencimiento si el lote existe en stock para el SKU/bodega seleccionados
+    // Autocompletar vencimiento si el lote existe en stock para el SKU/bodega seleccionados.
+    // En Cambio de Vencimiento NO autocompletamos (dejamos el campo vacío para que el
+    // usuario ingrese la fecha nueva). El vence actual se muestra en el preview.
+    const tipo = document.getElementById('aj-tipo')?.value || 'Positivo';
     const sku    = (document.getElementById('aj-sku')?.value || '').trim().toUpperCase();
     const bodega = document.getElementById('aj-bodega')?.value || '';
-    if (sku && bodega && val) {
+    if (tipo !== 'CambioVencimiento' && sku && bodega && val) {
         const stock = calcStock();
         const matches = Object.values(stock).filter(s => s.sku === sku && s.lote === val && s.bodega === bodega && s.cantidad > 0);
         if (matches.length) {
@@ -11975,6 +12060,7 @@ function onAjLoteChange() {
         }
     }
     _refreshAjusteUbicaciones();
+    _refreshCambioVencePreview();
 }
 
 // Pinta el selector de lotes en función del SKU+Bodega elegidos.
@@ -12091,6 +12177,71 @@ function saveAjuste() {
     const ajusteTipo = document.getElementById('aj-tipo')?.value || 'Positivo';
     const qty       = parseFloat(document.getElementById('aj-qty')?.value)||0;
     const obs       = (document.getElementById('aj-obs')?.value||'').trim();
+
+    // ── Cambio de Vencimiento ──────────────────────────────────────────
+    // Operación especial: no toca cantidades. Aplica a TODAS las líneas
+    // de stock con ese sku+lote (un lote físico tiene un único vencimiento).
+    // La historia de movimientos queda intacta — el nuevo vence se aplica
+    // en calcStock() sobre las líneas vivas.
+    if (ajusteTipo === 'CambioVencimiento') {
+        if (!sku)                 { showFormError('ajusteModal-err','Ingrese el SKU.'); return; }
+        if (!data.productos[sku]) { showFormError('ajusteModal-err',`SKU "${sku}" no existe en el maestro.`); return; }
+        if (!lote)                { showFormError('ajusteModal-err','Ingrese el lote.'); return; }
+        if (!vence)               { showFormError('ajusteModal-err','Ingrese el nuevo vencimiento.'); return; }
+        if (!obs)                 { showFormError('ajusteModal-err','Ingrese el motivo del cambio.'); return; }
+        const stockActual = calcStock();
+        const filas = Object.values(stockActual).filter(s => s.sku === sku && s.lote === lote && (parseFloat(s.cantidad)||0) > 0);
+        if (!filas.length) {
+            showFormError('ajusteModal-err', `No hay stock de ${sku} · Lote ${lote}. El cambio de vencimiento solo aplica a productos en stock.`);
+            return;
+        }
+        const venceAnterior = filas[0].vence || '';
+        if (venceAnterior === vence) {
+            showFormError('ajusteModal-err','El nuevo vencimiento es igual al actual.');
+            return;
+        }
+        const totalUd = filas.reduce((a, r) => a + (parseFloat(r.cantidad)||0), 0);
+        const descripcion = data.productos[sku]?.descripcion || '';
+        const mov = {
+            tipo: 'AjusteInventario', ajusteTipo: 'CambioVencimiento',
+            sku, lote,
+            vence,                       // nuevo vencimiento (aplicado por calcStock)
+            venceAnterior,               // para auditoría y display
+            descripcion,
+            cantidad: 0,                 // no afecta stock
+            bodega: bodega || '', ubicacion: ubic || '',
+            observaciones: obs,
+            fecha: new Date().toISOString(),
+            usuario: currentUser.email,
+            status: 'Aprobado'
+        };
+        showConfirm(
+            'Confirmar Cambio de Vencimiento',
+            'Se actualizará la fecha de vencimiento del stock vivo de ese lote',
+            `<strong>📅 Cambio de Vencimiento</strong><br>
+             <span style="color:var(--text3)">SKU:</span> <strong>${sku}</strong> · <span style="color:var(--text3)">Lote:</span> <strong>${lote}</strong><br>
+             <span style="color:var(--text3)">Vencimiento:</span> <strong>${venceAnterior||'—'}</strong> → <strong style="color:var(--accent2)">${vence}</strong><br>
+             <span style="color:var(--text3)">Stock afectado:</span> ${totalUd} ud en ${filas.length} línea(s)<br>
+             <span style="color:var(--text3)">Motivo:</span> ${obs}`,
+            'Confirmar Cambio',
+            'btn-primary',
+            async () => {
+                closeModal('ajusteModal');
+                const saveBtn = document.getElementById('btn-save-ajuste');
+                if (saveBtn) { saveBtn.disabled = false; saveBtn.innerHTML = 'Guardar Ajuste'; }
+                let numeroMovimiento = '';
+                try { numeroMovimiento = await generarNumeroMovimiento('AjusteInventario'); }
+                catch (e) { alert('No se pudo asignar el N° de movimiento: ' + (e.message || e)); return; }
+                mov.numeroMovimiento = numeroMovimiento;
+                db.ref(`usuarios/${rootUid || currentUser.uid}/movimientos/${Date.now()}`).set(mov)
+                    .then(() => {
+                        logAudit('Cambio de Vencimiento', 'AjusteInventario', sku, lote, `${numeroMovimiento} · ${venceAnterior||'—'} → ${vence} · ${totalUd} ud · ${obs}`);
+                    })
+                    .catch(e => { alert('Error al guardar el cambio: ' + e.message); });
+            }
+        );
+        return;
+    }
 
     if (!sku)                    { showFormError('ajusteModal-err','Ingrese el SKU.'); return; }
     if (!data.productos[sku])    { showFormError('ajusteModal-err',`SKU "${sku}" no existe en el maestro.`); return; }
@@ -12286,9 +12437,14 @@ function verTrazabilidadLote(sku, lote) {
                 meta = `Empresa: ${m.proveedor||'—'} | ${m.observaciones||''}`;
                 clase = 'salida';
             } else if (m.tipo === 'AjusteInventario') {
-                const esPos = m.ajusteTipo === 'Positivo';
-                desc = `Ajuste de Inventario: <strong style="color:${esPos?'var(--success)':'var(--danger)'}">${esPos?'+':'−'}${Math.abs(parseFloat(m.cantidad)||0)} ud.</strong> (${m.ajusteTipo||'—'})`;
-                meta = `Motivo: ${m.observaciones||'—'} | Bodega: ${m.bodega||'—'} / ${m.ubicacion||'—'}`;
+                if (m.ajusteTipo === 'CambioVencimiento') {
+                    desc = `📅 Cambio de Vencimiento: <strong>${m.venceAnterior||'—'} → <span style="color:var(--accent2)">${m.vence||'—'}</span></strong>`;
+                    meta = `Motivo: ${m.observaciones||'—'}`;
+                } else {
+                    const esPos = m.ajusteTipo === 'Positivo';
+                    desc = `Ajuste de Inventario: <strong style="color:${esPos?'var(--success)':'var(--danger)'}">${esPos?'+':'−'}${Math.abs(parseFloat(m.cantidad)||0)} ud.</strong> (${m.ajusteTipo||'—'})`;
+                    meta = `Motivo: ${m.observaciones||'—'} | Bodega: ${m.bodega||'—'} / ${m.ubicacion||'—'}`;
+                }
                 clase = 'ajuste';
             } else {
                 desc = `${m.tipo}: ${m.cantidad} ud. en ${m.bodega||'—'} / ${m.ubicacion||'—'}`;
