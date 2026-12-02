@@ -417,6 +417,14 @@ tbody tr:hover td{background:rgba(0,112,242,0.04);}
             </div>
             <input type="text" id="fDoc" class="form-input" placeholder="N° factura / guía..." oninput="renderDespachos()" style="min-width:160px">
             <input type="text" id="fZona" class="form-input" placeholder="Ubicación..." oninput="renderDespachos()" style="min-width:140px">
+            <select id="fComuna" class="form-select" onchange="renderDespachos()" title="Filtrar por comuna de despacho">
+              <option value="">Todas las comunas</option>
+            </select>
+            <select id="fOrden" class="form-select" onchange="renderDespachos()" title="Orden de la tabla">
+              <option value="fecha">Orden: Fecha (reciente)</option>
+              <option value="ubicacion">Orden: Ubicación (A-Z)</option>
+              <option value="comuna">Orden: Comuna (A-Z)</option>
+            </select>
             <button class="btn btn-icon btn-sm" onclick="clearFiltros()">✕ Limpiar</button>
           </div>
 
@@ -1260,7 +1268,41 @@ function clearFiltros() {
   const fB = document.getElementById('fBodega'); if (fB) fB.value = '';
   const fZ = document.getElementById('fZona'); if (fZ) fZ.value = '';
   const fD = document.getElementById('fDoc'); if (fD) fD.value = '';
+  const fC = document.getElementById('fComuna'); if (fC) fC.value = '';
+  const fO = document.getElementById('fOrden'); if (fO) fO.value = 'fecha';
   renderDespachos();
+}
+
+// Extrae la comuna desde el campo libre "destino" del movimiento. El formato
+// estándar cargado por index.html es "Dirección — Comuna" (separador em-dash).
+// Si no aparece, se intenta con " - " (guion con espacios) o la última coma.
+// Si no se logra reconocer, devuelve '' (el despacho queda fuera del select
+// de comunas pero sigue apareciendo en la tabla con destino completo).
+function _extraerComuna(destino) {
+  const s = String(destino || '').trim();
+  if (!s) return '';
+  let partes = s.split('—');
+  if (partes.length < 2) partes = s.split(' - ');
+  if (partes.length < 2) partes = s.split(',');
+  if (partes.length < 2) return '';
+  return partes[partes.length - 1].trim().toUpperCase();
+}
+
+// Pobla el select de comunas con las distintas comunas detectadas en los
+// despachos actuales. Preserva la selección si el valor sigue siendo válido.
+function _populateComunaFilter(despachos) {
+  const sel = document.getElementById('fComuna');
+  if (!sel) return;
+  const cur = sel.value;
+  const set = new Set();
+  despachos.forEach(o => {
+    const c = _extraerComuna(o.destino);
+    if (c) set.add(c);
+  });
+  const comunas = [...set].sort((a,b) => a.localeCompare(b));
+  sel.innerHTML = '<option value="">Todas las comunas</option>' +
+    comunas.map(c => `<option value="${c}">${c}</option>`).join('');
+  if (cur && comunas.includes(cur)) sel.value = cur;
 }
 
 // Pobla el filtro de bodegas con las bodegas registradas en el WMS. Preserva
@@ -1287,7 +1329,11 @@ function renderDespachos() {
   const fBodega = document.getElementById('fBodega')?.value || '';
   const fZona = (document.getElementById('fZona')?.value || '').toLowerCase();
   const fDoc  = (document.getElementById('fDoc')?.value || '').toLowerCase();
-  let rows = Object.values(_buildDespachos());
+  const fComuna = (document.getElementById('fComuna')?.value || '').toUpperCase();
+  const fOrden = document.getElementById('fOrden')?.value || 'fecha';
+  const todos = Object.values(_buildDespachos());
+  _populateComunaFilter(todos);
+  let rows = todos;
   // Rango de fechas (inclusivo). Si solo se setea un extremo, aplica como
   // límite abierto por el otro lado.
   if (fFechaDesde || fFechaHasta) {
@@ -1324,9 +1370,24 @@ function renderDespachos() {
   if (fDoc)  rows = rows.filter(o =>
     (o.documentoId||'').toLowerCase().includes(fDoc) ||
     (o.numeroMovimiento||'').toLowerCase().includes(fDoc));
-  // Orden por fecha de despacho (prioridad) y luego fecha de registro.
-  // Descendente (más reciente primero).
-  rows.sort((a,b) => (b.fechaDespacho || b.fecha || '').localeCompare(a.fechaDespacho || a.fecha || ''));
+  if (fComuna) rows = rows.filter(o => _extraerComuna(o.destino) === fComuna);
+  // Orden según selección del usuario. Default: por fecha de despacho (o de
+  // registro) descendente (más reciente primero). Alternativas: ubicación o
+  // comuna en orden alfabético (A-Z), con desempate por fecha descendente.
+  if (fOrden === 'ubicacion') {
+    rows.sort((a,b) =>
+      (a.destino||'').localeCompare(b.destino||'', 'es', { sensitivity: 'base' }) ||
+      (b.fechaDespacho || b.fecha || '').localeCompare(a.fechaDespacho || a.fecha || '')
+    );
+  } else if (fOrden === 'comuna') {
+    rows.sort((a,b) =>
+      (_extraerComuna(a.destino)||'ZZZ').localeCompare(_extraerComuna(b.destino)||'ZZZ', 'es', { sensitivity: 'base' }) ||
+      (a.destino||'').localeCompare(b.destino||'', 'es', { sensitivity: 'base' }) ||
+      (b.fechaDespacho || b.fecha || '').localeCompare(a.fechaDespacho || a.fecha || '')
+    );
+  } else {
+    rows.sort((a,b) => (b.fechaDespacho || b.fecha || '').localeCompare(a.fechaDespacho || a.fecha || ''));
+  }
   if (!rows.length) { tb.innerHTML = '<tr class="empty-row"><td colspan="8">Sin despachos para el filtro seleccionado</td></tr>'; return; }
   tb.innerHTML = rows.map(o => {
     // safeDoc = docKey interna (puede ser "{factura}__{numMov}"); se pasa a
