@@ -722,9 +722,21 @@ function handleLogout() { auth.signOut(); showLogin(); }
 // Escucha salidas del WMS (sólo tipo="Salida", vía índice) y el estado de los
 // despachos ya tomados. El chofer sólo ve lo que le corresponde según su
 // nombreOpcion y bodegasPermitidas — el filtro se aplica client-side.
+//
+// limitToLast(N): Firebase RTDB sólo permite una "dirección" de orden por
+// consulta, por lo que no podemos filtrar a la vez por tipo + fecha. Limitar
+// a las últimas N salidas (por push key, que es cronológico) acota tanto la
+// descarga inicial como cada re-sync cuando llega una Salida nueva. N=3000
+// cubre ~90 días de operación del maestro Celmedik (~1000 Salidas/mes), que
+// es ampliamente suficiente para la vista del conductor (pendientes, en
+// tránsito, entregadas recientes). Despachos operativos de más de 3 meses son
+// una anomalía de negocio, no un caso de uso válido; para consulta histórica
+// se usa transporte.html (perfil Maestro) que no tiene este límite.
+const _CONDUCTOR_SALIDAS_LIMIT = 3000;
 function attachListeners() {
   db.ref(`usuarios/${maestroUid}/movimientos`)
     .orderByChild('tipo').equalTo('Salida')
+    .limitToLast(_CONDUCTOR_SALIDAS_LIMIT)
     .on('value', s => {
       misMovimientos = s.val() || {};
       _movsReady = true;
