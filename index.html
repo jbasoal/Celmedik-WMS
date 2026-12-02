@@ -11253,17 +11253,24 @@ function renderStock() {
         const skuRowsBase = Object.values(acc).map(r => {
             const p = prods[r.sku] || {};
             let valorTotal = 0;
+            let qtyValorizable = 0;
             let hayStockValorizable = false;
             r.lineas.forEach(l => {
                 const q = parseFloat(l.cantidad) || 0;
                 if (q <= 0) return;
                 if ((l.bodega || '').trim().toUpperCase() === BODEGA_SIN_VALORIZACION) return;
                 hayStockValorizable = true;
+                qtyValorizable += q;
                 valorTotal += q * _precioLineaStock(l, p);
             });
+            // precioRef: usado para ordenar "por precio compra unitario".
+            // Antes usaba el seed por SKU; ahora promedia los precios reales
+            // de ingreso del stock vigente (ponderado por cantidad). Si no
+            // hay stock valorizable, cae al seed para mantener el orden.
+            const precioRef = qtyValorizable > 0 ? valorTotal / qtyValorizable : _precioCompraSku(r.sku, p);
             return {
                 sku: r.sku, total: r.total, lotes: r._lotSet.size, lineas: r.lineas,
-                precioRef: _precioCompraSku(r.sku, p),
+                precioRef,
                 valorTotal, hayStockValorizable
             };
         });
@@ -11399,12 +11406,20 @@ function renderStock() {
 
     // Agrupar filas por SKU+Lote+Bodega+Status. En vista TOTAL la bodega forma parte de la clave
     // (cada bodega es una fila); con bodega específica seleccionada, sólo hay una bodega visible.
+    //
+    // Precio: cada línea cruda (sku|lote|bodega|ubicacion) trae su propio
+    // precioCompra desde calcStock (propagado de la Entrada de ese lote).
+    // Al agrupar varias ubicaciones del mismo lote, promediamos ponderado
+    // por cantidad — así el precio de ingreso real se conserva en la fila
+    // agregada en vez de caer al seed por SKU. Si ninguna ubicación tiene
+    // precio en la línea, _precioLineaStock seguirá cayendo al seed más
+    // abajo (compatibilidad con lotes históricos sin precio registrado).
     const grouped = {};
     rows.forEach(s => {
         const stRow = getLoteStatus(s);
         const k = `${s.sku}|${s.lote}|${s.bodega||''}|${stRow}`;
         if (!grouped[k]) {
-            grouped[k] = { sku: s.sku, lote: s.lote, vence: s.vence, bodega: s.bodega, status: stRow, cantidad: 0, ubicaciones: [], facturasReserva: [] };
+            grouped[k] = { sku: s.sku, lote: s.lote, vence: s.vence, bodega: s.bodega, status: stRow, cantidad: 0, ubicaciones: [], facturasReserva: [], _precioSum: 0, _precioQty: 0 };
         } else if (s.vence && (!grouped[k].vence || s.vence < grouped[k].vence)) {
             grouped[k].vence = s.vence;
         }
@@ -11415,6 +11430,22 @@ function renderStock() {
         if (stRow === 'Reservado' && Array.isArray(s._reservas)) {
             grouped[k].facturasReserva.push(...s._reservas);
         }
+        // Acumular precio ponderado si la línea trae precioCompra válido.
+        if (qty > 0 && s.precioCompra != null && s.precioCompra !== '') {
+            const pLine = parseFloat(s.precioCompra);
+            if (!isNaN(pLine) && pLine >= 0) {
+                grouped[k]._precioSum += pLine * qty;
+                grouped[k]._precioQty += qty;
+            }
+        }
+    });
+    // Resolver el precio agregado: promedio ponderado por cantidad. Se
+    // escribe en el mismo campo que calcStock usa para la línea cruda, así
+    // _precioLineaStock lo detecta automáticamente (y, si no hay ninguna
+    // línea con precio, queda undefined y cae al seed).
+    Object.values(grouped).forEach(g => {
+        if (g._precioQty > 0) g.precioCompra = g._precioSum / g._precioQty;
+        delete g._precioSum; delete g._precioQty;
     });
     let aggRows = Object.values(grouped).filter(r => r.cantidad > 0);
 
@@ -11474,9 +11505,12 @@ function renderStock() {
             if (esEmimed) {
                 valorCells = '<td style="text-align:right;color:var(--text3)">—</td><td style="text-align:right;color:var(--text3)">—</td>';
             } else {
-                // Hoy: precio uniforme por SKU (desde maestro o seed). A futuro:
-                // _precioLineaStock permite que cada línea tenga su propio
-                // precio (p.ej. compras del mismo SKU a distintos proveedores).
+                // El precio del lote proviene del movimiento de Entrada que
+                // ingresó ese lote (propagado línea a línea en calcStock y
+                // promediado ponderado en la agregación de este render). Si
+                // el lote no tiene precio registrado en su Entrada (ingresos
+                // históricos sin precio), cae al seed por SKU en
+                // _precioLineaStock → _precioCompraSku.
                 const precio = _precioLineaStock(s, prods[s.sku]);
                 const qty = parseFloat(s.cantidad) || 0;
                 const total = precio * qty;
