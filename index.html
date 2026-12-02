@@ -382,6 +382,7 @@
         .badge-blue { background: rgba(0,112,242,0.09); color: var(--accent2); border: 1px solid rgba(0,112,242,0.25); }
         .badge-purple { background: rgba(107,47,190,0.09); color: var(--purple); border: 1px solid rgba(107,47,190,0.25); }
         .badge-gray { background: #F0F2F5; color: var(--text2); border: 1px solid var(--border); }
+        @keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: 0.3 } }
 
         /* ══════════════════════════════════════
            FILTER BAR
@@ -854,6 +855,10 @@
                     <div class="user-info-text">
                         <div class="user-email" id="userEmail">—</div>
                         <div class="user-role-tag" id="userRole">Cargando...</div>
+                        <div id="syncIndicator" style="display:none;font-size:10.5px;color:var(--warning);margin-top:2px">
+                            <span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--warning);margin-right:4px;animation:pulse 1.2s ease-in-out infinite"></span>
+                            Sincronizando historial...
+                        </div>
                     </div>
                 </div>
                 <button class="btn-logout" onclick="openPasswordModal()" style="margin-bottom:6px">
@@ -3169,6 +3174,11 @@ function _resetAppMemoryState() {
         userPerfil = null; rootUid = null; userClienteOwner = null;
         _stockCache = null;
         _ajMovItems = []; _ajMovHeader = null;
+        // Estado del listener de movimientos (ver attachListeners/_attachMovsListener)
+        _movsSnapsByBodega = {}; _movsBodegasRemaining = null;
+        _movsFirstFreshArrived = false; _movsLastFilterKey = '';
+        _movsCacheKeyActivo = '';
+        clearTimeout(_cacheWriteTimer); _cacheWriteTimer = null;
         // Limpia campos del login para que el siguiente usuario no vea el correo previo
         const e = document.getElementById('loginEmail'); if (e) e.value = '';
         const p = document.getElementById('loginPassword'); if (p) p.value = '';
@@ -4030,6 +4040,214 @@ function _scheduleRender(...names) {
         : setTimeout(_flushPendingRenders, 16);
 }
 
+// ══════════════════════════════════════════════════════════════════
+// LISTENERS DE MOVIMIENTOS
+// ══════════════════════════════════════════════════════════════════
+//
+// El nodo movimientos es ~96% del tráfico de carga (~8 MB, 12k+ regs).
+// Aplicamos dos optimizaciones complementarias:
+//
+// 1) Filtro server-side por bodega para perfiles restringidos (A).
+//    Cliente, Operador Los Angeles y Operario Santiago sólo pueden ver
+//    stock de sus bodegas; filtramos vía .orderByChild('bodega').equalTo
+//    (indexado en database.rules.json). Para perfiles sin restricción
+//    (Maestro / Farmacéutico / Operador / Visualizador) se mantiene la
+//    query completa — necesitan ver todas las bodegas.
+//
+// 2) Caché IndexedDB con stale-while-revalidate para TODOS los perfiles.
+//    Al entrar, hidratamos data.movimientos desde IDB → primer render
+//    instantáneo. En paralelo arranca el listener de Firebase; el primer
+//    snapshot fresco sobreescribe la caché y la UI se refresca. La
+//    caché NO es "fuente de verdad" — se descarta si tiene >24h o si
+//    el filterKey (perfil + bodegas) no coincide. No requiere
+//    regeneración manual: se auto-actualiza con cada snapshot fresco.
+let _wmsIdb = null;
+function _openWmsIdb() {
+    return new Promise((res, rej) => {
+        try {
+            const req = indexedDB.open('CelmedikWMS', 1);
+            req.onupgradeneeded = e => {
+                const db = e.target.result;
+                if (!db.objectStoreNames.contains('cache')) {
+                    db.createObjectStore('cache', { keyPath: 'key' });
+                }
+            };
+            req.onsuccess = e => { _wmsIdb = e.target.result; res(_wmsIdb); };
+            req.onerror = () => rej(req.error);
+        } catch (e) { rej(e); }
+    });
+}
+async function _cacheGet(key) {
+    try {
+        if (!_wmsIdb) await _openWmsIdb();
+        return await new Promise(res => {
+            const tx = _wmsIdb.transaction('cache', 'readonly');
+            const req = tx.objectStore('cache').get(key);
+            req.onsuccess = () => res(req.result || null);
+            req.onerror = () => res(null);
+        });
+    } catch (_) { return null; }
+}
+async function _cacheSet(key, value) {
+    try {
+        if (!_wmsIdb) await _openWmsIdb();
+        return await new Promise(res => {
+            const tx = _wmsIdb.transaction('cache', 'readwrite');
+            tx.objectStore('cache').put({ key, ...value });
+            tx.oncomplete = () => res(true);
+            tx.onerror = () => res(false);
+        });
+    } catch (_) { return false; }
+}
+async function _cacheDelete(key) {
+    try {
+        if (!_wmsIdb) await _openWmsIdb();
+        return await new Promise(res => {
+            const tx = _wmsIdb.transaction('cache', 'readwrite');
+            tx.objectStore('cache').delete(key);
+            tx.oncomplete = () => res(true);
+            tx.onerror = () => res(false);
+        });
+    } catch (_) { return false; }
+}
+
+// Escritura con debounce 2s — no bloquea interacción y evita escribir
+// la caché en cada evento de red cuando la operación ráfaga.
+let _cacheWriteTimer = null;
+function _scheduleCacheWrite(uid, mergedMovs, filterKey) {
+    clearTimeout(_cacheWriteTimer);
+    _cacheWriteTimer = setTimeout(() => {
+        _cacheWriteTimer = null;
+        _cacheSet(`movs:${uid}:${filterKey}`, { data: mergedMovs, syncedAt: Date.now() });
+    }, 2000);
+}
+
+// filterKey depende del perfil y las bodegas resueltas. Si el perfil
+// cambia o el conjunto de bodegas crece (sub-bodegas de cliente), el
+// filterKey también cambia y la caché anterior se descarta.
+function _currentFilterKey() {
+    const bs = bodegasFijasActual();
+    return `${userPerfil||''}:${(bs || ['*']).slice().sort().join(',')}`;
+}
+
+// Un sólo perfil restringido = perfil con bodegasFijas resueltas.
+// Clasificación estática por perfil (no mira data.bodegas): si un perfil
+// podría venir con bodegasFijas, lo marcamos como restringido y el
+// listener se arma después de cargar bodegas.
+function _perfilRestringido() {
+    const p = userPerfil;
+    return p === 'Cliente' || Object.prototype.hasOwnProperty.call(OPERADOR_BODEGA_FIJA, p);
+}
+
+// Estado del listener de movimientos — soporta 1..N subscripciones
+// cuando filtramos por varias bodegas.
+let _movsRefs = [];
+let _movsSnapsByBodega = {};  // bodega → snapshot
+let _movsFullRef = null;       // ref único cuando no hay filtro
+let _movsBodegasRemaining = null;  // Set de bodegas sin primer snap aún
+let _movsFirstFreshArrived = false; // true tras publicar el primer merge completo del servidor
+let _movsLastFilterKey = '';
+let _movsCacheKeyActivo = '';       // key IDB usado para hidratación — protege contra sobreescritura con cache más vieja
+
+function _publishMovs(uid, filterKey) {
+    // No publicar hasta que todos los sub-listeners tengan su primer snap,
+    // para no mostrar brevemente "stock parcial" antes de tener el merge completo.
+    if (_movsBodegasRemaining && _movsBodegasRemaining.size > 0) return;
+    const merged = {};
+    for (const partial of Object.values(_movsSnapsByBodega)) {
+        if (partial) Object.assign(merged, partial);
+    }
+    data.movimientos = merged;
+    _movsFirstFreshArrived = true;
+    // Ocultar indicador "Sincronizando..." ahora que los datos frescos están.
+    const si = document.getElementById('syncIndicator'); if (si) si.style.display = 'none';
+    _invalidateStockCache();
+    _invalidateBodegaFijaLoteCache();
+    _scheduleRender('movimientos','stock','cuarentena','facturasPorDespachar','stats');
+    _scheduleCacheWrite(uid, merged, filterKey);
+}
+
+function _detachMovsRefs() {
+    try { if (_movsFullRef) _movsFullRef.off(); } catch(_) {}
+    _movsFullRef = null;
+    _movsRefs.forEach(r => { try { r.off(); } catch(_) {} });
+    _movsRefs = [];
+    _movsSnapsByBodega = {};
+    _movsBodegasRemaining = null;
+}
+
+function _attachMovsListener(uid) {
+    _detachMovsRefs();
+    _movsFirstFreshArrived = false;
+    const filterKey = _currentFilterKey();
+    _movsLastFilterKey = filterKey;
+
+    if (!_perfilRestringido()) {
+        // Perfil sin restricción → query completa (comportamiento actual).
+        _movsFullRef = db.ref(`usuarios/${uid}/movimientos`);
+        _movsFullRef.on('value', s => {
+            _movsSnapsByBodega = { __all__: s.val() || {} };
+            _movsBodegasRemaining = null;  // no gating
+            _publishMovs(uid, filterKey);
+        });
+        return;
+    }
+
+    // Perfil restringido: una subscripción filtrada por cada bodega permitida.
+    const bodegas = bodegasFijasActual();
+    if (!bodegas || !bodegas.length) {
+        // Sin bodegas asignadas aún (p.ej. Cliente sin clienteOwner).
+        // El listener de bodegas llamará _reevaluarMovsListener() cuando lleguen.
+        return;
+    }
+    _movsBodegasRemaining = new Set(bodegas);
+    bodegas.forEach(b => {
+        const q = db.ref(`usuarios/${uid}/movimientos`).orderByChild('bodega').equalTo(b);
+        q.on('value', s => {
+            _movsSnapsByBodega[b] = s.val() || {};
+            if (_movsBodegasRemaining) _movsBodegasRemaining.delete(b);
+            if (_movsBodegasRemaining && _movsBodegasRemaining.size === 0) {
+                _movsBodegasRemaining = null;  // pasado el primer merge completo, ya no gatea
+            }
+            _publishMovs(uid, filterKey);
+        });
+        _movsRefs.push(q);
+    });
+}
+
+// Llamado desde el listener de bodegas cuando cambia el conjunto permitido
+// (ej. se agrega una sub-bodega de cliente al perfil 'Operador Los Angeles').
+function _reevaluarMovsListener(uid) {
+    if (!_perfilRestringido()) return;
+    const newKey = _currentFilterKey();
+    if (newKey === _movsLastFilterKey) return;
+    _attachMovsListener(uid);
+}
+
+// Hidrata data.movimientos desde IDB si hay caché válida. Se llama en
+// paralelo con la subscripción de Firebase; el primer snap fresco siempre
+// gana (via _movsFirstFreshArrived).
+async function _hydrateMovsFromCache(uid) {
+    const filterKey = _currentFilterKey();
+    const key = `movs:${uid}:${filterKey}`;
+    _movsCacheKeyActivo = key;
+    const CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+    const cached = await _cacheGet(key);
+    if (!cached || !cached.data || !cached.syncedAt) return;
+    if (Date.now() - cached.syncedAt > CACHE_MAX_AGE_MS) return;
+    // Si el filtro cambió mientras IDB leía, descartar.
+    if (_currentFilterKey() !== filterKey) return;
+    // Si Firebase ya mandó la verdad, nunca sobreescribir con caché.
+    if (_movsFirstFreshArrived) return;
+    data.movimientos = cached.data;
+    // Mostrar indicador sutil para que el usuario sepa que los datos locales
+    // están siendo verificados contra el servidor (se oculta en _publishMovs).
+    const si = document.getElementById('syncIndicator'); if (si) si.style.display = 'block';
+    _invalidateStockCache();
+    _invalidateBodegaFijaLoteCache();
+    _scheduleRender('movimientos','stock','cuarentena','facturasPorDespachar','stats');
+}
+
 function attachListeners() {
     const uid = rootUid || currentUser.uid;
     db.ref(`usuarios/${uid}/productos`).on('value', s => { data.productos = s.val()||{}; _scheduleRender('productos','stock','stats'); });
@@ -4043,8 +4261,15 @@ function attachListeners() {
         // cuarentena y devoluciones reflejen las sub-bodegas recién agregadas.
         _invalidateBodegaFijaLoteCache();
         _scheduleRender('bodegas','stats');
+        // Si cambió el conjunto de bodegas permitidas (perfil restringido),
+        // re-suscribir el listener de movimientos con el nuevo filtro.
+        try { _reevaluarMovsListener(uid); } catch(_) {}
     });
-    db.ref(`usuarios/${uid}/movimientos`).on('value', s => { data.movimientos = s.val()||{}; _invalidateStockCache(); _invalidateBodegaFijaLoteCache(); _scheduleRender('movimientos','stock','cuarentena','facturasPorDespachar','stats'); });
+    // Movimientos: subscripción condicional (ver bloque de arriba).
+    _attachMovsListener(uid);
+    // Hidratar en paralelo desde IDB (si hay caché válida). El primer snap
+    // fresco de Firebase siempre gana (_movsFirstFreshArrived).
+    _hydrateMovsFromCache(uid).catch(() => {});
     db.ref(`usuarios/${uid}/cuarentena`).on('value', s => { data.cuarentena = s.val()||{}; _scheduleRender('cuarentena','stats'); });
     db.ref(`usuarios/${uid}/devoluciones`).on('value', s => { data.devoluciones = s.val()||{}; _invalidateStockCache(); _invalidateBodegaFijaLoteCache(); _scheduleRender('devoluciones','stock','stats'); });
     db.ref(`usuarios/${uid}/ajustesMovimiento`).on('value', s => { data.ajustesMovimiento = s.val()||{}; _scheduleRender('ajustesMov'); });
@@ -4059,7 +4284,10 @@ function attachListeners() {
 function detachListeners() {
     if (!currentUser) return;
     const uid = rootUid || currentUser.uid;
-    ['productos','bodegas','clientes','movimientos','cuarentena','devoluciones','ajustesMovimiento','ordenesTransporte','facturasPorDespachar'].forEach(k => db.ref(`usuarios/${uid}/${k}`).off());
+    _detachMovsRefs();
+    _movsFirstFreshArrived = false;
+    _movsLastFilterKey = '';
+    ['productos','bodegas','clientes','cuarentena','devoluciones','ajustesMovimiento','ordenesTransporte','facturasPorDespachar'].forEach(k => db.ref(`usuarios/${uid}/${k}`).off());
     db.ref(`organizaciones/${uid}/conductores`).off();
 }
 
