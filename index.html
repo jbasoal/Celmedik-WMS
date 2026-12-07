@@ -2473,7 +2473,7 @@
         <div class="alert-banner warning" style="margin:8px 0;padding:8px 12px"><div class="alert-banner-text">Se creará un <strong>Ajuste de Inventario positivo</strong> por cada línea (mismo SKU, lote, bodega, ubicación y cantidad). La salida original permanece en Movimientos para trazabilidad.</div></div>
         <div class="btn-row">
             <button type="button" class="btn btn-ghost" onclick="closeModal('anularSalidaModal')">Cancelar</button>
-            <button type="button" class="btn" style="background:var(--danger);color:white;border-color:var(--danger)" onclick="confirmarAnularSalida()">Anular y generar ajustes</button>
+            <button type="button" id="btn-confirmar-anular-sal" class="btn" style="background:var(--danger);color:white;border-color:var(--danger)" onclick="confirmarAnularSalida()">Anular y generar ajustes</button>
         </div>
     </div>
 </div>
@@ -9432,11 +9432,23 @@ function abrirAnularSalida() {
         if (!numMov) return (m.anulacionDe || '') === docId;
         return false;
     });
+    // Señal independiente: alguna línea original ya tiene marca anuladoEn.
+    // Cubre el caso donde el ajuste positivo se grabó pero el listener aún no
+    // lo propagó a data.movimientos (tras un doble submit anterior).
+    const yaMarcada = _ajMovItems.some(it => it.original && it.original.anuladoEn);
+    const bloquearPorAnulPrevia = yaAnul || yaMarcada;
     const totalLineas = _ajMovItems.length;
     const totalQty = _ajMovItems.reduce((a, it) => a + (parseFloat(it.original.cantidad) || 0), 0);
-    const warn = yaAnul
-        ? `<br><span style="color:var(--warning);font-weight:600">⚠ Este N° Movimiento ya tiene una anulación previa registrada. Si confirmas, se generarán ajustes adicionales (riesgo de duplicación de stock).</span>`
-        : '';
+    const btnConfirmarSal = document.getElementById('btn-confirmar-anular-sal');
+    let warn = '';
+    if (bloquearPorAnulPrevia) {
+        warn = `<div style="margin-top:10px;padding:10px 12px;background:rgba(239,68,68,0.08);border:1px solid var(--danger);border-radius:6px;color:var(--danger);font-size:12px">
+            <strong>⛔ No se puede anular esta salida.</strong> Ya existe una anulación previa registrada para este N° Movimiento. Para evitar duplicar el reingreso de stock, no se permite una nueva anulación sobre el mismo movimiento.
+        </div>`;
+        if (btnConfirmarSal) { btnConfirmarSal.disabled = true; btnConfirmarSal.style.opacity = '0.5'; btnConfirmarSal.style.cursor = 'not-allowed'; }
+    } else {
+        if (btnConfirmarSal) { btnConfirmarSal.disabled = false; btnConfirmarSal.style.opacity = ''; btnConfirmarSal.style.cursor = ''; }
+    }
     const idLabel = numMov ? `N° Movimiento <strong>${numMov}</strong>` : `Documento <strong>${docId}</strong>`;
     document.getElementById('anular-info').innerHTML = `${idLabel} · <strong>${totalLineas}</strong> línea(s) · Total <strong>${totalQty}</strong> ud.${warn}`;
     document.getElementById('anular-motivo').value = '';
@@ -9520,7 +9532,12 @@ function _actualizarEstatusFacturaTrasAnulacion(docId, itemsAnulados, ahora, uid
     });
 }
 
+// Flag de reentrancia para evitar que un doble-click (o un click rápido durante
+// la latencia de Firebase) dispare dos anulaciones paralelas. Se complementa con
+// el disable del botón vía _setBtnLoading y con una revalidación en datos.
+let _anulandoSalidaEnCurso = false;
 async function confirmarAnularSalida() {
+    if (_anulandoSalidaEnCurso) return;
     if (userPerfil !== 'Maestro') { showFormError('anular-err', 'Solo el perfil Maestro puede anular salidas.'); return; }
     if (!_ajMovHeader || _ajMovHeader.tipo !== 'Salida' || !_ajMovItems.length) {
         showFormError('anular-err', 'No hay una salida cargada.'); return;
@@ -9529,12 +9546,33 @@ async function confirmarAnularSalida() {
     if (!motivo) { showFormError('anular-err', 'Ingrese el motivo de la anulación.'); return; }
     const docId  = _ajMovHeader.documentoId || '';
     const numMovAnulado = _ajMovHeader.numeroMovimiento || '';
+    // Revalidación al submit: si ya existe una anulación previa para este N°
+    // Movimiento, bloquear. Cubre el caso de UI desactualizada o de otro
+    // usuario que anuló entre el abrir modal y el confirmar.
+    const yaAnuladoDatos = Object.values(data.movimientos || {}).some(m => {
+        if (!m || m.tipo !== 'AjusteInventario') return false;
+        if (numMovAnulado && m.anulacionDeNumMov) return m.anulacionDeNumMov === numMovAnulado;
+        if (!numMovAnulado) return (m.anulacionDe || '') === docId;
+        return false;
+    });
+    const yaMarcadaDatos = _ajMovItems.some(it => it.original && it.original.anuladoEn);
+    if (yaAnuladoDatos || yaMarcadaDatos) {
+        showFormError('anular-err', 'Esta salida ya fue anulada. No se permite anular dos veces el mismo N° Movimiento.');
+        return;
+    }
+    _anulandoSalidaEnCurso = true;
+    _setBtnLoading('btn-confirmar-anular-sal', true);
     const uid = rootUid || currentUser.uid;
     const ahora = new Date().toISOString();
     // Un N° interno compartido por todas las líneas del ajuste de anulación.
     let numeroMovimiento = '';
     try { numeroMovimiento = await generarNumeroMovimiento('AjusteInventario'); }
-    catch (e) { showFormError('anular-err', 'No se pudo asignar el N° de movimiento: ' + (e.message || e)); return; }
+    catch (e) {
+        _anulandoSalidaEnCurso = false;
+        _setBtnLoading('btn-confirmar-anular-sal', false, 'Anular y generar ajustes');
+        showFormError('anular-err', 'No se pudo asignar el N° de movimiento: ' + (e.message || e));
+        return;
+    }
     const updates = {};
     const ts0 = Date.now();
     let n = 0;
@@ -9615,7 +9653,11 @@ async function confirmarAnularSalida() {
             const c = document.getElementById('ajMovResults');
             if (c) c.insertAdjacentHTML('afterbegin', `<div class="alert-banner success" style="margin:8px 0"><div class="alert-banner-icon">✓</div><div><div class="alert-banner-title">Salida ${anulRefLabel} anulada</div><div class="alert-banner-text">Se generaron ${n} ajuste(s) positivo(s) en Ajuste de Inventario. La salida original permanece en Movimientos para trazabilidad. Si el N° de documento coincide con una Factura por Despachar, su estatus se actualizó automáticamente.</div></div></div>`);
         })
-        .catch(err => showFormError('anular-err', 'Error: ' + err.message));
+        .catch(err => showFormError('anular-err', 'Error: ' + err.message))
+        .finally(() => {
+            _anulandoSalidaEnCurso = false;
+            _setBtnLoading('btn-confirmar-anular-sal', false, 'Anular y generar ajustes');
+        });
 }
 
 // ══ ANULACIÓN DE ENTRADA ══
@@ -9688,13 +9730,22 @@ function abrirAnularEntrada() {
         if (!numMov) return (m.anulacionDe || '') === docId;
         return false;
     });
+    // Señal independiente: alguna línea original ya tiene marca anuladoEn
+    // (cubre latencia del listener tras un doble submit).
+    const yaMarcada = _ajMovItems.some(it => it.original && it.original.anuladoEn);
+    const bloquearPorAnulPrevia = yaAnul || yaMarcada;
     const totalLineas = _ajMovItems.length;
     const totalQty = _ajMovItems.reduce((a, it) => a + (parseFloat(it.original.cantidad) || 0), 0);
     const bloqueos = _salidasAsociadasEntrada(_ajMovItems, _ajMovHeader.fecha);
     const info = document.getElementById('anular-ent-info');
     const btnConfirmar = document.getElementById('btn-confirmar-anular-ent');
     let warn = '';
-    if (bloqueos.length) {
+    if (bloquearPorAnulPrevia) {
+        warn = `<div style="margin-top:10px;padding:10px 12px;background:rgba(239,68,68,0.08);border:1px solid var(--danger);border-radius:6px;color:var(--danger);font-size:12px">
+            <strong>⛔ No se puede anular esta entrada.</strong> Ya existe una anulación previa registrada para este N° Movimiento. Para evitar duplicar el descuento de stock, no se permite una nueva anulación sobre el mismo movimiento.
+        </div>`;
+        if (btnConfirmar) { btnConfirmar.disabled = true; btnConfirmar.style.opacity = '0.5'; btnConfirmar.style.cursor = 'not-allowed'; }
+    } else if (bloqueos.length) {
         const detalle = bloqueos.map(b => {
             const salidasList = b.salidas.slice(0, 5).map(s => {
                 const f = s.fecha ? new Date(s.fecha).toLocaleDateString('es-CL') : '—';
@@ -9713,9 +9764,6 @@ function abrirAnularEntrada() {
         if (btnConfirmar) { btnConfirmar.disabled = true; btnConfirmar.style.opacity = '0.5'; btnConfirmar.style.cursor = 'not-allowed'; }
     } else {
         if (btnConfirmar) { btnConfirmar.disabled = false; btnConfirmar.style.opacity = ''; btnConfirmar.style.cursor = ''; }
-        if (yaAnul) {
-            warn = `<br><span style="color:var(--warning);font-weight:600">⚠ Este documento ya tiene una anulación previa registrada. Si confirmas, se generarán ajustes adicionales (riesgo de duplicación de descuento).</span>`;
-        }
     }
     const idLabelEnt = numMov ? `N° Movimiento <strong>${numMov}</strong>` : `Documento <strong>${docId}</strong>`;
     info.innerHTML = `${idLabelEnt} · <strong>${totalLineas}</strong> línea(s) · Total <strong>${totalQty}</strong> ud.${warn}`;
@@ -9724,7 +9772,9 @@ function abrirAnularEntrada() {
     openModal('anularEntradaModal');
 }
 
+let _anulandoEntradaEnCurso = false;
 async function confirmarAnularEntrada() {
+    if (_anulandoEntradaEnCurso) return;
     if (userPerfil !== 'Maestro') { showFormError('anular-ent-err', 'Solo el perfil Maestro puede anular entradas.'); return; }
     if (!_ajMovHeader || _ajMovHeader.tipo !== 'Entrada' || !_ajMovItems.length) {
         showFormError('anular-ent-err', 'No hay una entrada cargada.'); return;
@@ -9741,11 +9791,30 @@ async function confirmarAnularEntrada() {
     if (!motivo) { showFormError('anular-ent-err', 'Ingrese el motivo de la anulación.'); return; }
     const docId = _ajMovHeader.documentoId || '';
     const numMovAnulado = _ajMovHeader.numeroMovimiento || '';
+    // Revalidación al submit: anulación previa.
+    const yaAnuladoDatos = Object.values(data.movimientos || {}).some(m => {
+        if (!m || m.tipo !== 'AjusteInventario') return false;
+        if (numMovAnulado && m.anulacionDeNumMov) return m.anulacionDeNumMov === numMovAnulado;
+        if (!numMovAnulado) return (m.anulacionDe || '') === docId;
+        return false;
+    });
+    const yaMarcadaDatos = _ajMovItems.some(it => it.original && it.original.anuladoEn);
+    if (yaAnuladoDatos || yaMarcadaDatos) {
+        showFormError('anular-ent-err', 'Esta entrada ya fue anulada. No se permite anular dos veces el mismo N° Movimiento.');
+        return;
+    }
+    _anulandoEntradaEnCurso = true;
+    _setBtnLoading('btn-confirmar-anular-ent', true);
     const uid = rootUid || currentUser.uid;
     const ahora = new Date().toISOString();
     let numeroMovimiento = '';
     try { numeroMovimiento = await generarNumeroMovimiento('AjusteInventario'); }
-    catch (e) { showFormError('anular-ent-err', 'No se pudo asignar el N° de movimiento: ' + (e.message || e)); return; }
+    catch (e) {
+        _anulandoEntradaEnCurso = false;
+        _setBtnLoading('btn-confirmar-anular-ent', false, 'Anular y generar ajustes');
+        showFormError('anular-ent-err', 'No se pudo asignar el N° de movimiento: ' + (e.message || e));
+        return;
+    }
     const updates = {};
     const ts0 = Date.now();
     let n = 0;
@@ -9821,7 +9890,11 @@ async function confirmarAnularEntrada() {
             const c = document.getElementById('ajMovResults');
             if (c) c.insertAdjacentHTML('afterbegin', `<div class="alert-banner success" style="margin:8px 0"><div class="alert-banner-icon">✓</div><div><div class="alert-banner-title">Entrada ${docId} anulada</div><div class="alert-banner-text">Se generaron ${n} ajuste(s) negativo(s) en Ajuste de Inventario. La entrada original permanece en Movimientos para trazabilidad.</div></div></div>`);
         })
-        .catch(err => showFormError('anular-ent-err', 'Error: ' + err.message));
+        .catch(err => showFormError('anular-ent-err', 'Error: ' + err.message))
+        .finally(() => {
+            _anulandoEntradaEnCurso = false;
+            _setBtnLoading('btn-confirmar-anular-ent', false, 'Anular y generar ajustes');
+        });
 }
 
 // ══ INTEGRACIÓN GOOGLE DRIVE (via Apps Script Web App) ══
