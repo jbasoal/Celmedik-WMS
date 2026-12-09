@@ -679,6 +679,30 @@ tbody tr:hover td{background:rgba(0,112,242,0.04);}
   </div>
 </div>
 
+<!-- ═══ MODAL: MARCAR ENTREGADA SIN FOTO (solo Maestro) ═══
+     Permite cerrar como "Entregada" un despacho desde el panel admin sin
+     requerir que el conductor adjunte el cedible. Genera el mismo hito que el
+     flujo normal y marca entregaAdmin:true + sinFotoMotivo para trazabilidad. -->
+<div id="marcarEntregadaAdminModal" class="modal">
+  <div class="modal-box" style="max-width:500px">
+    <div class="modal-header">
+      <div><div class="modal-title">Marcar como Entregada (sin foto)</div><div class="modal-subtitle">Solo perfil Maestro — queda registrado el motivo en la trazabilidad</div></div>
+      <button class="modal-close" onclick="closeModal('marcarEntregadaAdminModal')">✕</button>
+    </div>
+    <div id="mea-err" class="form-error-banner" style="display:none"></div>
+    <div id="mea-info" style="margin-bottom:12px;padding:8px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;font-size:13px"></div>
+    <div class="form-group">
+      <label class="form-label">Motivo / observación <span style="color:var(--danger)">*</span></label>
+      <textarea class="form-textarea" id="mea-motivo" placeholder="Ej: entrega confirmada verbalmente, cliente no envió cedible firmado, etc." rows="3"></textarea>
+    </div>
+    <div class="alert-banner warning" style="margin:8px 0;padding:8px 12px"><div class="alert-banner-text">Este despacho quedará en estado <strong>Entregada</strong> sin foto de cedible. El hito se registra con tu usuario y queda marcado como entrega administrativa en la trazabilidad.</div></div>
+    <div class="btn-row">
+      <button type="button" class="btn btn-ghost" onclick="closeModal('marcarEntregadaAdminModal')">Cancelar</button>
+      <button type="button" id="btn-confirmar-mea" class="btn btn-success-sm" onclick="confirmarMarcarEntregadaAdmin()">✓ Confirmar entrega</button>
+    </div>
+  </div>
+</div>
+
 <!-- ═══ MODAL: CAMBIO ESTADO (admin) ═══ -->
 <div id="cambioEstadoModal" class="modal">
   <div class="modal-box">
@@ -1789,9 +1813,16 @@ function openDetalleDespacho(docId) {
   const btnRow = document.querySelector('#detalleOTModal .btn-row');
   if (btnRow) {
     const canReasignar = (o.estado === 'Entregada Parcial' || o.estado === 'No Entregada');
+    // Solo Maestro puede forzar "Entregada" sin foto. Se habilita mientras el
+    // despacho no esté ya cerrado (Entregada / Cerrada / etc.) — estados que
+    // ya son terminales no deberían volver a Entregada por este atajo.
+    const canMarcarEntregada = userPerfil === 'Maestro' &&
+      (o.estado === 'Pendiente' || o.estado === 'Asignada' || o.estado === 'En Tránsito');
+    const safeKey = (o.docKey||o.documentoId).replace(/'/g,"\\'");
     btnRow.innerHTML = `
       <button class="btn btn-ghost btn-sm" onclick="closeModal('detalleOTModal')">Cerrar</button>
-      ${canReasignar ? `<button class="btn btn-warning-sm btn-sm need-write" onclick="openReasignarCerrarPorDoc('${(o.docKey||o.documentoId).replace(/'/g,"\\'")}')">⇄ Reasignar o cerrar</button>` : ''}
+      ${canMarcarEntregada ? `<button class="btn btn-success-sm btn-sm need-write" onclick="openMarcarEntregadaAdmin('${safeKey}')">✓ Marcar entregada (sin foto)</button>` : ''}
+      ${canReasignar ? `<button class="btn btn-warning-sm btn-sm need-write" onclick="openReasignarCerrarPorDoc('${safeKey}')">⇄ Reasignar o cerrar</button>` : ''}
     `;
   }
   openModal('detalleOTModal');
@@ -1800,6 +1831,97 @@ function openDetalleDespacho(docId) {
 // Mantén alias para no romper llamados previos: el único que quedaba era
 // desde la columna de acciones del card de OT manual, ahora removido.
 function openDetalleOT(id) { return openDetalleDespacho(id); }
+
+// ══ MARCAR ENTREGADA SIN FOTO (solo Maestro) ══
+// Flujo administrativo que escribe en /organizaciones/{orgUid}/despachos/{docKey}
+// el mismo payload que el conductor cuando confirma entrega — pero sin fotos y
+// marcando entregaAdmin:true + sinFotoMotivo para trazabilidad. Se expone sólo
+// cuando userPerfil === 'Maestro' y el despacho aún no está en estado terminal.
+let _meaDocKey = null;
+let _marcandoEntregadaEnCurso = false;
+function openMarcarEntregadaAdmin(docKey) {
+  if (userPerfil !== 'Maestro') { showToast('Solo el perfil Maestro puede marcar entregas sin cedible.', 'warning'); return; }
+  const o = _buildDespachos()[docKey];
+  if (!o) { showToast('No se encontró el despacho.', 'danger'); return; }
+  if (!['Pendiente','Asignada','En Tránsito'].includes(o.estado)) {
+    showToast(`Este despacho está en estado "${o.estado}". Ya no se puede marcar como entregada por esta vía.`, 'warning');
+    return;
+  }
+  _meaDocKey = docKey;
+  const infoEl = document.getElementById('mea-info');
+  if (infoEl) infoEl.innerHTML = `<strong>${o.documentoId}</strong> · ${o.cliente || '—'} · Estado actual: <strong>${o.estado}</strong>`;
+  const ta = document.getElementById('mea-motivo'); if (ta) ta.value = '';
+  const err = document.getElementById('mea-err'); if (err) { err.style.display = 'none'; err.textContent = ''; }
+  openModal('marcarEntregadaAdminModal');
+}
+
+async function confirmarMarcarEntregadaAdmin() {
+  if (_marcandoEntregadaEnCurso) return;
+  const errEl = document.getElementById('mea-err');
+  const showErr = (msg) => { if (errEl) { errEl.textContent = msg; errEl.style.display = 'block'; } };
+  if (userPerfil !== 'Maestro') { showErr('Solo el perfil Maestro puede marcar entregas sin cedible.'); return; }
+  if (!_meaDocKey) { showErr('No hay despacho seleccionado.'); return; }
+  const motivo = (document.getElementById('mea-motivo')?.value || '').trim();
+  if (!motivo) { showErr('Ingrese el motivo o observación de la entrega sin cedible.'); return; }
+  const o = _buildDespachos()[_meaDocKey];
+  if (!o) { showErr('No se encontró el despacho.'); return; }
+  if (!['Pendiente','Asignada','En Tránsito'].includes(o.estado)) {
+    showErr(`Este despacho ya está en estado "${o.estado}". Refresca la vista.`);
+    return;
+  }
+  _marcandoEntregadaEnCurso = true;
+  const btn = document.getElementById('btn-confirmar-mea');
+  const btnText = btn ? btn.innerHTML : '';
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-sm dark"></span> Guardando…'; }
+  try {
+    // Guardrail server-side: re-chequea estado directo en RTDB para evitar que
+    // un cambio concurrente (conductor que acaba de marcar algo) sea pisado.
+    const snap = await db.ref(`organizaciones/${orgUid}/despachos/${_meaDocKey}/estado`).once('value');
+    const estadoActual = snap.val();
+    if (estadoActual && !['Pendiente','Asignada','En Tránsito','En Ruta'].includes(estadoActual)) {
+      showErr(`El despacho cambió de estado a "${estadoActual}" mientras editabas. Refresca y vuelve a intentar.`);
+      return;
+    }
+    const now = new Date().toISOString();
+    const hitoId = 'H-' + Date.now();
+    const basePath = `organizaciones/${orgUid}/despachos/${_meaDocKey}`;
+    const hito = {
+      estado: 'Entregada',
+      fecha: now,
+      lat: null, lng: null,
+      observaciones: motivo,
+      entregaConObservaciones: true,
+      entregaParcial: false,
+      entregaExternoSinCedible: false,
+      entregaAdmin: true,
+      sinFotoMotivo: motivo,
+      usuario: currentUser.email
+    };
+    const updates = {
+      [`${basePath}/estado`]: 'Entregada',
+      [`${basePath}/entregadoEn`]: now,
+      [`${basePath}/tieneFotoCedible`]: false,
+      [`${basePath}/tieneFotosEntrega`]: false,
+      [`${basePath}/entregaConObservaciones`]: true,
+      [`${basePath}/entregaParcial`]: false,
+      [`${basePath}/entregaExternoSinCedible`]: false,
+      [`${basePath}/entregaAdmin`]: true,
+      [`${basePath}/entregaAdminPor`]: currentUser.email,
+      [`${basePath}/entregaAdminMotivo`]: motivo,
+      [`${basePath}/observacionesCierre`]: motivo,
+      [`${basePath}/hitos/${hitoId}`]: hito
+    };
+    await db.ref().update(updates);
+    showToast(`Despacho ${o.documentoId} marcado como Entregada (sin foto).`, 'success');
+    saveNotif(`Admin marcó ${o.documentoId} como Entregada sin cedible — motivo: ${motivo}`);
+    closeModal('marcarEntregadaAdminModal');
+  } catch (err) {
+    showErr('Error al guardar: ' + (err.message || err));
+  } finally {
+    _marcandoEntregadaEnCurso = false;
+    if (btn) { btn.disabled = false; btn.innerHTML = btnText; }
+  }
+}
 
 // Inserta un bloque con el cedible destacado al inicio del cuerpo del detalle.
 // La imagen se baja on-demand desde /despachoFotos para no inflar el listener
