@@ -428,6 +428,14 @@ tbody tr:hover td{background:rgba(0,112,242,0.04);}
             <button class="btn btn-icon btn-sm" onclick="clearFiltros()">✕ Limpiar</button>
           </div>
 
+          <!-- BULK: solo Maestro. Marca como Entregadas (sin foto) todas las
+               salidas en estado "En Tránsito" cuyo Transportado por = Externo. -->
+          <div id="bulkExternoToolbar" class="need-write" style="display:none;margin:0 0 12px;">
+            <button class="btn btn-success-sm btn-sm" onclick="openMarcarEntregadaAdminBulkExterno()" title="Marca como Entregada (sin foto) todas las salidas Externo que estén En Tránsito">
+              ✓ Marcar Externo en Tránsito como entregados (sin foto)
+            </button>
+          </div>
+
           <!-- TABLE -->
           <div class="card" style="padding:0;">
             <div class="table-wrap">
@@ -703,6 +711,36 @@ tbody tr:hover td{background:rgba(0,112,242,0.04);}
   </div>
 </div>
 
+<!-- ═══ MODAL: MARCAR ENTREGADAS SIN FOTO — BULK EXTERNO EN TRÁNSITO ═══
+     Variante bulk del flujo "Marcar entregada sin foto". Lista todos los
+     despachos cuyo Transportado por = Externo y estado = En Tránsito, y
+     cierra todos en una sola actualización multi-path. Solo Maestro. -->
+<div id="marcarEntregadaAdminBulkModal" class="modal">
+  <div class="modal-box" style="max-width:640px">
+    <div class="modal-header">
+      <div><div class="modal-title">Marcar Externo en Tránsito como Entregadas (sin foto)</div><div class="modal-subtitle">Acción masiva — solo perfil Maestro</div></div>
+      <button class="modal-close" onclick="closeModal('marcarEntregadaAdminBulkModal')">✕</button>
+    </div>
+    <div id="meab-err" class="form-error-banner" style="display:none"></div>
+    <div id="meab-info" style="margin-bottom:12px;padding:8px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;font-size:13px"></div>
+    <div id="meab-lista-wrap" style="max-height:220px;overflow:auto;border:1px solid var(--border);border-radius:6px;margin-bottom:12px;display:none">
+      <table style="font-size:12px;width:100%">
+        <thead><tr><th style="text-align:left;padding:6px 10px">N° Factura / Guía</th><th style="text-align:left;padding:6px 10px">Cliente</th><th style="text-align:left;padding:6px 10px">Bodega</th><th style="text-align:left;padding:6px 10px">Transportado por</th></tr></thead>
+        <tbody id="meab-lista"></tbody>
+      </table>
+    </div>
+    <div class="form-group">
+      <label class="form-label">Motivo / observación <span style="color:var(--danger)">*</span></label>
+      <textarea class="form-textarea" id="meab-motivo" placeholder="Ej: cierre masivo de entregas Externo confirmadas, cedibles no entregados por transportista, etc." rows="3"></textarea>
+    </div>
+    <div class="alert-banner warning" style="margin:8px 0;padding:8px 12px"><div class="alert-banner-text">Todos los despachos listados quedarán en estado <strong>Entregada</strong> sin foto de cedible. El mismo motivo se registra en cada hito con tu usuario y queda marcado como entrega administrativa en la trazabilidad.</div></div>
+    <div class="btn-row">
+      <button type="button" class="btn btn-ghost" onclick="closeModal('marcarEntregadaAdminBulkModal')">Cancelar</button>
+      <button type="button" id="btn-confirmar-meab" class="btn btn-success-sm" onclick="confirmarMarcarEntregadaAdminBulkExterno()">✓ Confirmar entrega masiva</button>
+    </div>
+  </div>
+</div>
+
 <!-- ═══ MODAL: CAMBIO ESTADO (admin) ═══ -->
 <div id="cambioEstadoModal" class="modal">
   <div class="modal-box">
@@ -948,6 +986,11 @@ document.addEventListener('DOMContentLoaded', () => {
     // oculta todo lo marcado con .need-write (botones +, ✏, ⏸/▶, ⇄, etc).
     if (userPerfil === 'Visualizador') {
       document.body.classList.add('perfil-visualizador');
+    }
+    // Toolbar bulk "Externo en tránsito": sólo visible al Maestro.
+    if (userPerfil === 'Maestro') {
+      const bulkTb = document.getElementById('bulkExternoToolbar');
+      if (bulkTb) bulkTb.style.display = '';
     }
     // Por defecto: sin filtros adicionales. El rango de fechas arranca el
     // 2026-10-16 (fecha en que inició operación la app de conductor) para no
@@ -1919,6 +1962,125 @@ async function confirmarMarcarEntregadaAdmin() {
     showErr('Error al guardar: ' + (err.message || err));
   } finally {
     _marcandoEntregadaEnCurso = false;
+    if (btn) { btn.disabled = false; btn.innerHTML = btnText; }
+  }
+}
+
+// ══ BULK: MARCAR EXTERNO EN TRÁNSITO COMO ENTREGADAS SIN FOTO ══
+// Enumera todos los despachos cuyo Transportado por = /^externo/i y estado
+// consolidado = En Tránsito, los muestra en el modal, pide motivo y los cierra
+// con una sola llamada multi-path a RTDB. Mismo payload que
+// confirmarMarcarEntregadaAdmin() — queda entregaAdmin:true y sinFotoMotivo
+// en cada despacho y en su hito, para auditoría.
+let _meabDocKeys = [];
+let _marcandoEntregadaBulkEnCurso = false;
+function _matchesBulkExterno(o) {
+  return o && o.estado === 'En Tránsito' && /^externo(\b|$)/i.test(o.transportadoPor || '');
+}
+function openMarcarEntregadaAdminBulkExterno() {
+  if (userPerfil !== 'Maestro') { showToast('Solo el perfil Maestro puede marcar entregas sin cedible.', 'warning'); return; }
+  const despachos = _buildDespachos();
+  const matches = Object.entries(despachos).filter(([_,o]) => _matchesBulkExterno(o));
+  _meabDocKeys = matches.map(([k]) => k);
+  const infoEl = document.getElementById('meab-info');
+  const listaWrap = document.getElementById('meab-lista-wrap');
+  const lista = document.getElementById('meab-lista');
+  const btn = document.getElementById('btn-confirmar-meab');
+  const motivoEl = document.getElementById('meab-motivo');
+  const errEl = document.getElementById('meab-err');
+  if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+  if (motivoEl) motivoEl.value = '';
+  if (!matches.length) {
+    if (infoEl) infoEl.innerHTML = '<strong>No hay despachos</strong> con Transportado por = Externo que estén actualmente En Tránsito.';
+    if (listaWrap) listaWrap.style.display = 'none';
+    if (btn) btn.disabled = true;
+  } else {
+    if (infoEl) infoEl.innerHTML = `Se cerrarán <strong>${matches.length}</strong> despacho${matches.length === 1 ? '' : 's'} (Transportado por = Externo · estado = En Tránsito).`;
+    if (lista) lista.innerHTML = matches.map(([_,o]) => {
+      const tp = [o.transportadoPor || '—', (o.transportadoPorDetalle || '').trim()].filter(Boolean).join(' · ');
+      return `<tr><td style="padding:5px 10px">${o.documentoId || '—'}</td><td style="padding:5px 10px">${o.cliente || '—'}</td><td style="padding:5px 10px">${o.bodega || '—'}</td><td style="padding:5px 10px">${tp}</td></tr>`;
+    }).join('');
+    if (listaWrap) listaWrap.style.display = '';
+    if (btn) btn.disabled = false;
+  }
+  openModal('marcarEntregadaAdminBulkModal');
+}
+
+async function confirmarMarcarEntregadaAdminBulkExterno() {
+  if (_marcandoEntregadaBulkEnCurso) return;
+  const errEl = document.getElementById('meab-err');
+  const showErr = (msg) => { if (errEl) { errEl.textContent = msg; errEl.style.display = 'block'; } };
+  if (userPerfil !== 'Maestro') { showErr('Solo el perfil Maestro puede marcar entregas sin cedible.'); return; }
+  if (!_meabDocKeys.length) { showErr('No hay despachos para procesar.'); return; }
+  const motivo = (document.getElementById('meab-motivo')?.value || '').trim();
+  if (!motivo) { showErr('Ingrese el motivo o observación de la entrega sin cedible.'); return; }
+  _marcandoEntregadaBulkEnCurso = true;
+  const btn = document.getElementById('btn-confirmar-meab');
+  const btnText = btn ? btn.innerHTML : '';
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-sm dark"></span> Guardando…'; }
+  try {
+    // Guardrail server-side: verificamos el estado actual en RTDB de cada
+    // despacho antes de incluirlo en el update. Si uno cambió (p.ej. ya
+    // Entregada / Cerrada), lo saltamos y lo reportamos al final.
+    const despachos = _buildDespachos();
+    const now = new Date().toISOString();
+    const updates = {};
+    const incluidos = [];
+    const omitidos = [];
+    for (const docKey of _meabDocKeys) {
+      const o = despachos[docKey];
+      if (!o || !_matchesBulkExterno(o)) {
+        omitidos.push({ docKey, motivo: 'ya no coincide con el filtro' });
+        continue;
+      }
+      const snap = await db.ref(`organizaciones/${orgUid}/despachos/${docKey}/estado`).once('value');
+      const estadoActual = snap.val();
+      if (estadoActual && !['Pendiente','Asignada','En Tránsito','En Ruta'].includes(estadoActual)) {
+        omitidos.push({ docKey, motivo: `estado actual "${estadoActual}"` });
+        continue;
+      }
+      const basePath = `organizaciones/${orgUid}/despachos/${docKey}`;
+      const hitoId = 'H-' + Date.now() + '-' + Math.floor(Math.random() * 1e6);
+      const hito = {
+        estado: 'Entregada',
+        fecha: now,
+        lat: null, lng: null,
+        observaciones: motivo,
+        entregaConObservaciones: true,
+        entregaParcial: false,
+        entregaExternoSinCedible: false,
+        entregaAdmin: true,
+        sinFotoMotivo: motivo,
+        usuario: currentUser.email
+      };
+      updates[`${basePath}/estado`] = 'Entregada';
+      updates[`${basePath}/entregadoEn`] = now;
+      updates[`${basePath}/tieneFotoCedible`] = false;
+      updates[`${basePath}/tieneFotosEntrega`] = false;
+      updates[`${basePath}/entregaConObservaciones`] = true;
+      updates[`${basePath}/entregaParcial`] = false;
+      updates[`${basePath}/entregaExternoSinCedible`] = false;
+      updates[`${basePath}/entregaAdmin`] = true;
+      updates[`${basePath}/entregaAdminPor`] = currentUser.email;
+      updates[`${basePath}/entregaAdminMotivo`] = motivo;
+      updates[`${basePath}/observacionesCierre`] = motivo;
+      updates[`${basePath}/hitos/${hitoId}`] = hito;
+      incluidos.push(o.documentoId || docKey);
+    }
+    if (!Object.keys(updates).length) {
+      showErr(`No se actualizó ningún despacho. ${omitidos.length} fueron omitidos (${omitidos.map(x => x.motivo).join(', ')}).`);
+      return;
+    }
+    await db.ref().update(updates);
+    const msgOk = `Se marcaron ${incluidos.length} despacho${incluidos.length === 1 ? '' : 's'} Externo como Entregada (sin foto).` +
+      (omitidos.length ? ` ${omitidos.length} omitido${omitidos.length === 1 ? '' : 's'}.` : '');
+    showToast(msgOk, 'success');
+    saveNotif(`Admin cerró ${incluidos.length} despachos Externo en tránsito como Entregada sin cedible — motivo: ${motivo}` + (omitidos.length ? ` · omitidos: ${omitidos.length}` : ''));
+    closeModal('marcarEntregadaAdminBulkModal');
+  } catch (err) {
+    showErr('Error al guardar: ' + (err.message || err));
+  } finally {
+    _marcandoEntregadaBulkEnCurso = false;
     if (btn) { btn.disabled = false; btn.innerHTML = btnText; }
   }
 }
