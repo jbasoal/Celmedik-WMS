@@ -33,3 +33,6 @@ Desktop.ini
 # ── Backups y uploads locales del operador ──
 backups/
 uploads/
+
+# ── Proyecto OT-Biodial anidado (repo git independiente) ──
+OT-Biodial/

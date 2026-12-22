@@ -2138,7 +2138,7 @@
         <div class="form-row">
             <div class="form-group">
                 <label class="form-label">Tipo <span style="color:var(--danger)">*</span></label>
-                <select class="form-select" id="md-tipo" required onchange="_refreshMiStatusField(this.value); _refreshNumMovPreview(); if (typeof _mlSync==='function') _mlSync()">
+                <select class="form-select" id="md-tipo" required onchange="_refreshMiStatusField(this.value); _refreshNumMovPreview(); if (typeof _mlSync==='function') _mlSync(); if (typeof _mpDescuentoRefresh==='function') _mpDescuentoRefresh().catch(()=>{})">
                     <option value="">Seleccionar...</option>
                     <option value="Entrada">Entrada</option>
                     <option value="Salida">Salida</option>
@@ -2297,6 +2297,22 @@
                 </tr></thead><tbody id="tDocItems"></tbody></table>
             </div>
             <div id="doc-items-total" style="text-align:right;margin-top:8px;font-weight:600;color:var(--text2);font-size:13px"></div>
+        </div>
+
+        <!-- ── DESCUENTO DE MATERIAS PRIMAS (OT-Biodial) ── -->
+        <!-- Visible solo en: Entrada + bodega CELMEDIK BIODIAL + ≥1 ítem concentrado. -->
+        <div id="mp-descuento-wrap" style="display:none;margin-bottom:16px;background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:14px 16px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+                <div>
+                    <div style="font-size:12px;font-weight:700;color:var(--text2);text-transform:uppercase;letter-spacing:.5px">🧪 Descuento de Materias Primas · OT-Biodial</div>
+                    <div style="font-size:11px;color:var(--text3);margin-top:2px">Esta entrada incluye concentrados. Puedes descontar automáticamente las MP consumidas según la fórmula.</div>
+                </div>
+                <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--text);cursor:pointer;user-select:none">
+                    <input type="checkbox" id="mp-descuento-toggle" checked onchange="_mpDescuentoRefresh()" style="width:16px;height:16px;cursor:pointer">
+                    Descontar MP
+                </label>
+            </div>
+            <div id="mp-descuento-detalle" style="font-size:12px;color:var(--text2);margin-top:6px"></div>
         </div>
 
         <div class="btn-row">
@@ -2492,6 +2508,14 @@
             <textarea class="form-textarea" id="anular-ent-motivo" placeholder="Ej: error de ingreso de datos al registrar la entrada" rows="3"></textarea>
         </div>
         <div class="alert-banner warning" style="margin:8px 0;padding:8px 12px"><div class="alert-banner-text">Se creará un <strong>Ajuste de Inventario negativo</strong> por cada línea (mismo SKU, lote, bodega, ubicación y cantidad). La entrada original permanece en Movimientos para trazabilidad. Verifique que haya stock suficiente para descontar.</div></div>
+        <!-- Reversión de MP de OT-Biodial — visible solo si la entrada tenía mpDescontadas. -->
+        <div id="anular-ent-mp-wrap" style="display:none;margin:8px 0;padding:10px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:6px">
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--text);cursor:pointer;user-select:none">
+                <input type="checkbox" id="anular-ent-mp-toggle" checked style="width:16px;height:16px;cursor:pointer">
+                🧪 Reversar materias primas descontadas en OT-Biodial
+            </label>
+            <div id="anular-ent-mp-detalle" style="font-size:12px;color:var(--text2);margin-top:6px"></div>
+        </div>
         <div class="btn-row">
             <button type="button" class="btn btn-ghost" onclick="closeModal('anularEntradaModal')">Cancelar</button>
             <button type="button" id="btn-confirmar-anular-ent" class="btn" style="background:var(--danger);color:white;border-color:var(--danger)" onclick="confirmarAnularEntrada()">Anular y generar ajustes</button>
@@ -5281,6 +5305,8 @@ function onDocBodegaChange() {
     // En Salida, el dropdown "Transportado por" depende de la bodega:
     // solo muestra conductores que pueden retirar de esta bodega.
     if (tipo === 'Salida') _poblarTransportadoSelect();
+    // Refrescar bloque MP (visibilidad depende de bodega CELMEDIK BIODIAL).
+    if (typeof _mpDescuentoRefresh === 'function') { _mpDescuentoRefresh().catch(()=>{}); }
 }
 
 function onMdTipoChange() {
@@ -7281,6 +7307,7 @@ function renderDocItems() {
     let tot = `Total: <strong>${totalQty}</strong> unidades`;
     if (totalPrecio > 0) tot += ` · Total neto: <strong>$${totalPrecio.toLocaleString('es-CL')}</strong>`;
     totalEl.innerHTML = tot;
+    if (typeof _mpDescuentoRefresh === 'function') { _mpDescuentoRefresh().catch(()=>{}); }
 }
 
 function resetItemForm() {
@@ -7856,8 +7883,78 @@ function saveDocumento() {
                 alert('No se pudo asignar el N° interno de movimiento: ' + (e.message || e));
                 return;
             }
+            // ── Descuento de MP en OT-Biodial (si aplica) ──
+            // Se decide ANTES de armar el multi-path update para que, si falla
+            // stock, se aborte la operación sin consumir correlativos extra.
+            // El descuento se agrupa por SKU+Lote (no por pallet): mpDescontadas
+            // se guarda en el PRIMER mov. del grupo, los demás pallets quedan
+            // sin el campo. Los ConsumoOT se agregan al mismo multi-path update
+            // → atomicidad.
+            let mpPlanGlobal = null;      // { porGrupo } cuando aplica
+            if (_mpDescuentoAplica()) {
+                const toggle = document.getElementById('mp-descuento-toggle');
+                if (toggle && toggle.checked) {
+                    try {
+                        await _otLoadData(true);
+                    } catch (e) {
+                        _setBtnLoading('btn-save-doc', false, 'Finalizar y Guardar');
+                        alert('No se pudo leer OT-Biodial para el descuento de MP: ' + (e.message||e));
+                        return;
+                    }
+                    const { requeridos, porGrupo, skipped } = _mpCalcRequeridos(movDocItems, _otFormulasCache);
+                    const otStock = _otCalcStock(_otMovsCache);
+                    const { plan, faltantes } = _mpPlanFEFO(requeridos, otStock);
+                    if (faltantes.length) {
+                        _setBtnLoading('btn-save-doc', false, 'Finalizar y Guardar');
+                        const txt = faltantes.map(f => {
+                            const nom = (_otInsumosCache[f.skuMP]?.descripcion) || f.skuMP;
+                            return `• ${f.skuMP} ${nom}: requiere ${_mpFmtQty(f.requerido, f.unidad)}, disponible ${_mpFmtQty(f.disponible, f.unidad)} (faltan ${_mpFmtQty(f.falta, f.unidad)})`;
+                        }).join('\n');
+                        alert(`❌ Stock de MP insuficiente en ${OT_BODEGA_MP}. No se puede guardar la entrada.\n\n${txt}\n\nIngresá stock de MP en OT-Biodial o desactivá "Descontar MP" para guardar sin consumo.`);
+                        return;
+                    }
+                    // Asignar lotes del plan FEFO a cada GRUPO (SKU+Lote).
+                    // Se consume por MP de forma independiente respetando el orden FEFO.
+                    const pool = {}; // skuMP -> [{loteMP, cantidad, bodega, ubicacion, vence, unidad}]
+                    plan.forEach(p => { (pool[p.skuMP] = pool[p.skuMP] || []).push({...p}); });
+                    porGrupo.forEach(g => {
+                        const asignados = [];
+                        g.consumos.forEach(c => {
+                            let pend = c.cantidad;
+                            const arr = pool[c.skuMP] || [];
+                            while (pend > 1e-9 && arr.length) {
+                                const head = arr[0];
+                                const toma = Math.min(head.cantidad, pend);
+                                asignados.push({
+                                    skuMP: c.skuMP, loteMP: head.loteMP, cantidad: toma,
+                                    bodega: head.bodega, ubicacion: head.ubicacion,
+                                    vence: head.vence, unidad: c.unidad
+                                });
+                                head.cantidad -= toma;
+                                pend -= toma;
+                                if (head.cantidad <= 1e-9) arr.shift();
+                            }
+                        });
+                        g.asignados = asignados;
+                    });
+                    mpPlanGlobal = { porGrupo };
+                }
+            }
+
             const updates = {};
             const ts0 = Date.now();
+            // Si hay descuento, reservamos el correlativo CMK una sola vez.
+            let cmkNumero = '';
+            if (mpPlanGlobal) {
+                try { cmkNumero = await _mpReservarCorrelativoCMK(); }
+                catch (e) {
+                    _setBtnLoading('btn-save-doc', false, 'Finalizar y Guardar');
+                    alert('No se pudo reservar el correlativo CMK: ' + (e.message||e));
+                    return;
+                }
+            }
+            const otTsBase = ts0 + 10000; // separa keys OT-Biodial de las de Celmedik
+            let otIdx = 0;
             movDocItems.forEach((item, i) => {
                 const mov = {
                     numeroMovimiento,
@@ -7887,6 +7984,68 @@ function saveDocumento() {
                     mov.palletTotal = item.palletTotal;
                     mov.palletGroupId = item.palletGroupId;
                 }
+                // ── MP descontadas: SOLO en el primer mov. del grupo SKU+Lote ──
+                // Un documento de Entrada se divide en N líneas (pallets) por
+                // mismo SKU+Lote. El descuento es ÚNICO por grupo, por eso
+                // mpDescontadas se escribe en el primer pallet; los demás no
+                // llevan el campo. La reversión busca el campo en cualquiera
+                // de los movs y revierte una sola vez.
+                if (mpPlanGlobal) {
+                    const grupoPlan = mpPlanGlobal.porGrupo.find(g => g.indicesItems[0] === i);
+                    if (grupoPlan && grupoPlan.asignados && grupoPlan.asignados.length) {
+                        const entradaKey = String(ts0 + i);
+                        const consumosParaMov = [];
+                        grupoPlan.asignados.forEach(a => {
+                            const otKey = String(otTsBase + otIdx++);
+                            const insumo = _otInsumosCache[a.skuMP] || {};
+                            const otMov = {
+                                numero: cmkNumero + (otIdx > 1 ? '-' + otIdx : ''),
+                                tipo: 'ConsumoOT',
+                                otTipo: 'ConcentradoCelmedikWMS',
+                                origen: 'Celmedik-WMS',
+                                sku: a.skuMP,
+                                descripcion: insumo.descripcion || '',
+                                lote: a.loteMP || '',
+                                vence: '',
+                                cantidad: a.cantidad,
+                                unidad: a.unidad || insumo.unidad || 'Kg',
+                                bodega: a.bodega || OT_BODEGA_MP,
+                                ubicacion: a.ubicacion || '',
+                                status: 'Aprobado',
+                                otId: `celmedik_${entradaKey}_grp`,
+                                documentoId: `celmedik_${numeroMovimiento}`,
+                                celmedikEntradaKey: entradaKey,
+                                celmedikNumMov: numeroMovimiento,
+                                celmedikSku: item.sku,
+                                celmedikLote: item.lote,
+                                celmedikSkuLote: `${item.sku}__${item.lote}`,
+                                celmedikDocumentoId: documentoId,
+                                celmedikReferencia: numDoc || '',
+                                celmedikFactor: grupoPlan.factor,
+                                celmedikPallets: grupoPlan.indicesItems.length,
+                                celmedikQtyTotalGrupo: grupoPlan.qtyTotal,
+                                fecha: fechaISO,
+                                observaciones: `Consumo automático por Entrada de concentrado en Celmedik-WMS — ${item.sku} lote ${item.lote||'—'} · ${grupoPlan.qtyTotal} ud. en ${grupoPlan.indicesItems.length} pallet(s) (${grupoPlan.factor===2?'×2, >1000 uds':'×1'})`,
+                                usuario
+                            };
+                            updates[`usuarios/${uid}/otBiodial/movimientos/${otKey}`] = otMov;
+                            consumosParaMov.push({
+                                otKey, skuMP: a.skuMP, loteMP: a.loteMP, cantidad: a.cantidad,
+                                unidad: a.unidad || 'Kg', bodega: a.bodega || OT_BODEGA_MP,
+                                ubicacion: a.ubicacion || '', vence: a.vence || ''
+                            });
+                        });
+                        mov.mpDescontadas = {
+                            cmkNumero,
+                            factor: grupoPlan.factor,
+                            qtyTotalGrupo: grupoPlan.qtyTotal,
+                            palletsEnGrupo: grupoPlan.indicesItems.length,
+                            formulaDescripcion: grupoPlan.formulaDescripcion || '',
+                            bodegaOT: OT_BODEGA_MP,
+                            consumos: consumosParaMov
+                        };
+                    }
+                }
                 updates[`usuarios/${uid}/movimientos/${ts0 + i}`] = mov;
             });
             db.ref().update(updates)
@@ -7904,7 +8063,15 @@ function saveDocumento() {
                         if (mov) data.movimientos[movId] = mov;
                     }
                     _invalidateStockCache();
+                    if (mpPlanGlobal) _otInvalidateCache();
                     logAudit(tipo, 'Movimientos', `${movDocItems.length} SKUs`, documentoId, `Total: ${totalUnidades} ud.`);
+                    if (mpPlanGlobal) {
+                        const gruposConMP = mpPlanGlobal.porGrupo.filter(g => g.asignados && g.asignados.length);
+                        const totalConsumos = gruposConMP.reduce((a,g) => a + g.asignados.length, 0);
+                        logAudit('Descuento MP (OT-Biodial)', 'Movimientos',
+                            `${gruposConMP.length} grupo(s) SKU+Lote`, cmkNumero,
+                            `${totalConsumos} consumo(s) FEFO · Bodega MP: ${OT_BODEGA_MP}`);
+                    }
                     // Si es Salida y coincide con una Factura por Despachar "abierta"
                     // (Pendiente o Parcialmente despachada), recalcular su estatus según
                     // el total ya despachado por SKU vs. el total original. Puede quedar:
@@ -9769,6 +9936,36 @@ function abrirAnularEntrada() {
     info.innerHTML = `${idLabelEnt} · <strong>${totalLineas}</strong> línea(s) · Total <strong>${totalQty}</strong> ud.${warn}`;
     document.getElementById('anular-ent-motivo').value = '';
     const err = document.getElementById('anular-ent-err'); if (err) err.style.display = 'none';
+    // ── Reversión de MP de OT-Biodial (si la entrada descontó) ──
+    const mpWrap = document.getElementById('anular-ent-mp-wrap');
+    const mpDet  = document.getElementById('anular-ent-mp-detalle');
+    const mpToggle = document.getElementById('anular-ent-mp-toggle');
+    const lineasConMP = _ajMovItems.filter(it => it.original && it.original.mpDescontadas
+        && Array.isArray(it.original.mpDescontadas.consumos) && it.original.mpDescontadas.consumos.length);
+    if (lineasConMP.length && mpWrap) {
+        mpWrap.style.display = 'block';
+        if (mpToggle) mpToggle.checked = true;
+        if (mpDet) {
+            // Suma por MP para preview — misma unidad por MP (asumimos Kg).
+            const porMP = {};
+            lineasConMP.forEach(it => {
+                (it.original.mpDescontadas.consumos || []).forEach(c => {
+                    const k = c.skuMP;
+                    if (!porMP[k]) porMP[k] = { cantidad: 0, unidad: c.unidad||'Kg', lotes: [] };
+                    porMP[k].cantidad += (parseFloat(c.cantidad)||0);
+                    porMP[k].lotes.push(`${c.loteMP||'—'}: ${_mpFmtQty(c.cantidad, c.unidad)}`);
+                });
+            });
+            const porMPHTML = Object.entries(porMP).map(([mp, v]) =>
+                `<li><strong>${mp}</strong>: +${_mpFmtQty(v.cantidad, v.unidad)} (reingresa a: ${v.lotes.join(' · ')})</li>`
+            ).join('');
+            mpDet.innerHTML = `Esta entrada descontó MP de <strong>${OT_BODEGA_MP}</strong>. Al anular, se reingresan exactamente los mismos lotes:
+                <ul style="margin:6px 0 0 18px;padding:0;color:var(--text)">${porMPHTML}</ul>`;
+        }
+    } else if (mpWrap) {
+        mpWrap.style.display = 'none';
+        if (mpDet) mpDet.innerHTML = '';
+    }
     openModal('anularEntradaModal');
 }
 
@@ -9883,12 +10080,79 @@ async function confirmarAnularEntrada() {
         cambiosItems: [],
         resumen: resumenLineas.slice(0, 30)
     };
+
+    // ── Reversión de MP en OT-Biodial (si aplica) ──
+    // No recalcula FEFO: reversa EXACTAMENTE los lotes guardados en mpDescontadas
+    // al momento del descuento original. Mismo multi-path update → atomicidad.
+    const mpToggle = document.getElementById('anular-ent-mp-toggle');
+    const mpToggleWrap = document.getElementById('anular-ent-mp-wrap');
+    const reversarMP = !!(mpToggle && mpToggle.checked && mpToggleWrap && mpToggleWrap.style.display !== 'none');
+    let otRevTotal = 0;
+    if (reversarMP) {
+        let cmkRev = '';
+        try { cmkRev = await _mpReservarCorrelativoCMK(); }
+        catch (e) {
+            _anulandoEntradaEnCurso = false;
+            _setBtnLoading('btn-confirmar-anular-ent', false, 'Anular y generar ajustes');
+            showFormError('anular-ent-err', 'No se pudo reservar correlativo CMK para reversión: ' + (e.message||e));
+            return;
+        }
+        const otRevTsBase = Date.now() + 20000;
+        let otRevIdx = 0;
+        _ajMovItems.forEach(it => {
+            const o = it.original || {};
+            const mp = o.mpDescontadas;
+            if (!mp || !Array.isArray(mp.consumos) || !mp.consumos.length) return;
+            mp.consumos.forEach(c => {
+                const cant = parseFloat(c.cantidad) || 0;
+                if (cant <= 0) return;
+                const otKey = String(otRevTsBase + otRevIdx++);
+                updates[`usuarios/${uid}/otBiodial/movimientos/${otKey}`] = {
+                    numero: cmkRev + (otRevIdx > 1 ? '-' + otRevIdx : ''),
+                    tipo: 'AjusteInventario',
+                    otTipo: 'ReversionConcentradoCelmedikWMS',
+                    origen: 'Celmedik-WMS',
+                    sku: c.skuMP,
+                    descripcion: (_otInsumosCache && _otInsumosCache[c.skuMP]?.descripcion) || '',
+                    lote: c.loteMP || '',
+                    vence: c.vence || '',
+                    cantidad: cant,
+                    unidad: c.unidad || 'Kg',
+                    bodega: c.bodega || OT_BODEGA_MP,
+                    ubicacion: c.ubicacion || '',
+                    status: 'Aprobado',
+                    otId: `celmedik_${it.key}-CANC`,
+                    documentoId: `celmedik_${numeroMovimiento}-CANC`,
+                    celmedikEntradaKey: it.key,
+                    celmedikNumMov: numMovAnulado || '',
+                    celmedikAnulacionNumMov: numeroMovimiento,
+                    celmedikSku: o.sku || '',
+                    celmedikLote: o.lote || '',
+                    celmedikSkuLote: `${o.sku||''}__${o.lote||''}`,
+                    celmedikDocumentoId: docId,
+                    celmedikReferencia: _ajMovHeader.referencia || '',
+                    fecha: ahora,
+                    observaciones: `Reversión por anulación de entrada Celmedik-WMS — ${o.sku||''} lote ${o.lote||'—'} (motivo: ${motivo})`,
+                    usuario: currentUser.email
+                };
+                otRevTotal++;
+            });
+        });
+    }
+
     db.ref().update(updates)
         .then(() => {
             logAudit('Anular Entrada', 'Movimientos', `${n} líneas`, docId, `Ajustes negativos generados · Motivo: ${motivo}`);
+            if (otRevTotal > 0) {
+                _otInvalidateCache();
+                logAudit('Reversión MP (OT-Biodial)', 'Movimientos', `${otRevTotal} consumo(s) revertidos`, numMovAnulado, `Motivo: ${motivo}`);
+            }
             closeModal('anularEntradaModal');
             const c = document.getElementById('ajMovResults');
-            if (c) c.insertAdjacentHTML('afterbegin', `<div class="alert-banner success" style="margin:8px 0"><div class="alert-banner-icon">✓</div><div><div class="alert-banner-title">Entrada ${docId} anulada</div><div class="alert-banner-text">Se generaron ${n} ajuste(s) negativo(s) en Ajuste de Inventario. La entrada original permanece en Movimientos para trazabilidad.</div></div></div>`);
+            if (c) {
+                const mpTxt = otRevTotal > 0 ? ` Y se reingresaron <strong>${otRevTotal}</strong> lote(s) de MP en OT-Biodial (${OT_BODEGA_MP}).` : '';
+                c.insertAdjacentHTML('afterbegin', `<div class="alert-banner success" style="margin:8px 0"><div class="alert-banner-icon">✓</div><div><div class="alert-banner-title">Entrada ${docId} anulada</div><div class="alert-banner-text">Se generaron ${n} ajuste(s) negativo(s) en Ajuste de Inventario.${mpTxt} La entrada original permanece en Movimientos para trazabilidad.</div></div></div>`);
+            }
         })
         .catch(err => showFormError('anular-ent-err', 'Error: ' + err.message))
         .finally(() => {
@@ -10977,6 +11241,288 @@ function _toggleStockSku(sku) {
 //   medicamento → tipo "Medicamento" en el maestro y NO concentrado
 //   dispmed     → todo lo demás (el resto de los productos)
 const CONCENTRADO_SKUS = new Set(Object.keys(PALLET_SIZE_BY_SKU));
+
+// ══════════════════════════════════════════════════════════════════════
+// INTEGRACIÓN OT-BIODIAL — Descuento de MP por entrada de concentrados
+// ══════════════════════════════════════════════════════════════════════
+// Al registrar una Entrada en CELMEDIK BIODIAL de un SKU concentrado con
+// la opción "Descontar MP" activa, se consume stock de materias primas
+// de OT-Biodial según la fórmula del SKU (FEFO sobre lotes Aprobados).
+// Si la entrada tiene >1000 unidades, se duplica el descuento (regla por
+// línea individual: 2 preparaciones del mismo lote en el mismo día).
+// Mismo proyecto Firebase (celmedik-inventario, RTDB) — multi-path
+// update atómico entre la entrada Celmedik y los ConsumoOT en OT-Biodial.
+const OT_BODEGA_MP = 'Biodial';
+const OT_FORMULA_PATH = (rootUid, sku) => `usuarios/${rootUid}/otBiodial/formulas/${sku}`;
+const OT_FORMULAS_ROOT = (rootUid)      => `usuarios/${rootUid}/otBiodial/formulas`;
+const OT_INSUMOS_ROOT  = (rootUid)      => `usuarios/${rootUid}/otBiodial/insumos`;
+const OT_MOVS_ROOT     = (rootUid)      => `usuarios/${rootUid}/otBiodial/movimientos`;
+const OT_CONTADOR_CMK  = (rootUid, y)   => `usuarios/${rootUid}/otBiodial/contadores/CMK/${y}`;
+
+// Caches en memoria (invalidadas en logout o reset).
+let _otFormulasCache = null;    // { skuConcentrado: formulaObj }
+let _otInsumosCache  = null;    // { skuMP: insumoObj }
+let _otMovsCache     = null;    // { key: movObj }
+let _otCacheLoadedAt = 0;
+const _OT_CACHE_TTL_MS = 30 * 1000; // 30s: fresco para el preview
+
+function _otInvalidateCache() {
+    _otFormulasCache = null;
+    _otInsumosCache  = null;
+    _otMovsCache     = null;
+    _otCacheLoadedAt = 0;
+}
+
+async function _otLoadData(force) {
+    const uid = rootUid;
+    if (!uid) throw new Error('No hay rootUid disponible.');
+    const fresh = (Date.now() - _otCacheLoadedAt) < _OT_CACHE_TTL_MS;
+    if (!force && fresh && _otFormulasCache && _otInsumosCache && _otMovsCache) return;
+    const [sFor, sIns, sMov] = await Promise.all([
+        db.ref(OT_FORMULAS_ROOT(uid)).once('value'),
+        db.ref(OT_INSUMOS_ROOT(uid)).once('value'),
+        db.ref(OT_MOVS_ROOT(uid)).once('value'),
+    ]);
+    _otFormulasCache = sFor.val() || {};
+    _otInsumosCache  = sIns.val() || {};
+    _otMovsCache     = sMov.val() || {};
+    _otCacheLoadedAt = Date.now();
+}
+
+// Status efectivo con vencimiento (replica getLoteStatus de OT-Biodial).
+function _otGetLoteStatus(s) {
+    if (!s) return '';
+    const hoy = new Date().toISOString().slice(0,10);
+    if (s.vence && s.vence < hoy) return 'Vencido';
+    return s.status || 'Aprobado';
+}
+
+// Replica calcStock() de OT-Biodial — agrega por (sku|lote|bodega|ubicacion).
+// Procesa movs ordenados por fecha ASC. Entrada + AjusteInventario suman;
+// ConsumoOT + Destrucción restan; Ajuste solo cambia status.
+function _otCalcStock(movs) {
+    const stock = {};
+    const arr = Object.values(movs || {})
+        .filter(Boolean)
+        .sort((a,b) => String(a.fecha||'').localeCompare(String(b.fecha||'')));
+    for (const m of arr) {
+        const key = `${m.sku||''}|${m.lote||''}|${m.bodega||''}|${m.ubicacion||''}`;
+        if (!stock[key]) {
+            stock[key] = { sku:m.sku||'', lote:m.lote||'', bodega:m.bodega||'',
+                           ubicacion:m.ubicacion||'', cantidad:0, vence:'', status:'Aprobado' };
+        }
+        const s = stock[key];
+        const q = parseFloat(m.cantidad) || 0;
+        if (m.tipo === 'Entrada' || m.tipo === 'AjusteInventario') s.cantidad += q;
+        else if (m.tipo === 'ConsumoOT' || m.tipo === 'Destrucción' || m.tipo === 'Destruccion') s.cantidad -= q;
+        else if (m.tipo === 'Ajuste' && m.status) s.status = m.status;
+        if (m.tipo === 'Entrada' && m.vence && !s.vence) s.vence = m.vence;
+    }
+    return stock;
+}
+
+// Suma requeridos por MP a partir de los ítems de concentrado del documento.
+// **Agrupa por SKU+Lote**: una entrada de concentrado se divide en N líneas
+// (una por pallet) en movDocItems. El descuento debe ser ÚNICO por SKU+Lote,
+// usando la cantidad total sumada de todos los pallets de ese lote. Factor
+// ×2 cuando qtyTotal del grupo > 1000.
+// Devuelve { requeridos: {skuMP: {cantidad, unidad}}, porGrupo:[...], skipped:[...] }
+function _mpCalcRequeridos(items, formulas) {
+    const requeridos = {};
+    const gruposMap = new Map(); // clave `sku__lote` -> grupo
+    const skipped = [];
+    (items || []).forEach((it, idx) => {
+        const skuU = (it.sku || '').trim().toUpperCase();
+        if (!CONCENTRADO_SKUS.has(skuU)) return;
+        const lote = (it.lote || '').trim();
+        const clave = `${skuU}__${lote}`;
+        if (!gruposMap.has(clave)) {
+            gruposMap.set(clave, {
+                clave, sku: it.sku, skuU, lote,
+                qtyTotal: 0, indicesItems: [], descripcion: it.descripcion || ''
+            });
+        }
+        const g = gruposMap.get(clave);
+        g.qtyTotal += (parseFloat(it.qty) || 0);
+        g.indicesItems.push(idx);
+    });
+    const porGrupo = [];
+    for (const g of gruposMap.values()) {
+        const f = formulas[g.skuU] || formulas[g.sku];
+        if (!f || !Array.isArray(f.items) || !f.items.length) {
+            skipped.push({ sku: g.sku, lote: g.lote, motivo: 'Sin fórmula en OT-Biodial' });
+            continue;
+        }
+        const factor = (g.qtyTotal > 1000) ? 2 : 1;
+        const consumos = [];
+        f.items.forEach(mp => {
+            const sMP = (mp.sku || '').trim();
+            if (!sMP) return;
+            const cant = (parseFloat(mp.cantidad) || 0) * factor;
+            if (cant <= 0) return;
+            if (!requeridos[sMP]) requeridos[sMP] = { cantidad: 0, unidad: mp.unidad || 'Kg' };
+            requeridos[sMP].cantidad += cant;
+            consumos.push({ skuMP: sMP, cantidad: cant, unidad: mp.unidad || 'Kg' });
+        });
+        porGrupo.push({
+            clave: g.clave, sku: g.sku, lote: g.lote,
+            qtyTotal: g.qtyTotal, factor,
+            indicesItems: g.indicesItems.slice().sort((a,b) => a - b),
+            consumos,
+            formulaDescripcion: f.descripcion || ''
+        });
+    }
+    return { requeridos, porGrupo, skipped };
+}
+
+// Plan FEFO: para cada MP requerida, consume del lote con vence más cercano
+// (vacíos al final). Particiona entre lotes si no alcanza con uno.
+// Solo considera stock de la bodega OT_BODEGA_MP y lotes en estado Aprobado.
+// Devuelve { plan:[{skuMP, loteMP, cantidad, bodega, ubicacion, vence}], faltantes:[{skuMP, falta, disponible, requerido}] }
+function _mpPlanFEFO(requeridos, otStock) {
+    const plan = [];
+    const faltantes = [];
+    for (const [skuMP, req] of Object.entries(requeridos)) {
+        const lotes = Object.values(otStock)
+            .filter(s => s.sku === skuMP && s.bodega === OT_BODEGA_MP
+                      && (parseFloat(s.cantidad)||0) > 1e-9
+                      && _otGetLoteStatus(s) === 'Aprobado')
+            .sort((a,b) => (a.vence || '9999-12-31').localeCompare(b.vence || '9999-12-31'));
+        let pendiente = req.cantidad;
+        const disponibleTotal = lotes.reduce((a,l) => a + (parseFloat(l.cantidad)||0), 0);
+        for (const l of lotes) {
+            if (pendiente <= 1e-9) break;
+            const disp = parseFloat(l.cantidad) || 0;
+            const toma = Math.min(disp, pendiente);
+            if (toma > 1e-9) {
+                plan.push({
+                    skuMP, loteMP: l.lote, cantidad: toma,
+                    bodega: l.bodega, ubicacion: l.ubicacion, vence: l.vence || '',
+                    unidad: req.unidad
+                });
+                pendiente -= toma;
+            }
+        }
+        if (pendiente > 1e-6) {
+            faltantes.push({ skuMP, requerido: req.cantidad, disponible: disponibleTotal,
+                             falta: pendiente, unidad: req.unidad });
+        }
+    }
+    return { plan, faltantes };
+}
+
+// ¿Aplica el bloque MP para la combinación actual de tipo + bodega + ítems?
+function _mpDescuentoAplica() {
+    const tipo = document.getElementById('md-tipo')?.value || '';
+    const bodega = (document.getElementById('md-bodega')?.value || '').trim();
+    if (tipo !== 'Entrada') return false;
+    if (bodega.toUpperCase() !== 'CELMEDIK BIODIAL') return false;
+    if (!_bodegaPermitida(bodega)) return false;
+    const hayConc = (movDocItems || []).some(it => CONCENTRADO_SKUS.has((it.sku||'').trim().toUpperCase()));
+    return hayConc;
+}
+
+// Formatea cantidades en unidad original con 3 decimales y sin ceros sobrantes.
+function _mpFmtQty(n, unidad) {
+    const v = Number(n || 0);
+    const s = (Math.abs(v) >= 100 ? v.toFixed(2) : v.toFixed(3)).replace(/\.?0+$/, '');
+    return `${s} ${unidad || ''}`.trim();
+}
+
+// Re-renderiza el bloque UI del descuento de MP (muestra/oculta + preview + faltantes).
+// Se llama cuando cambia tipo, bodega, se agregan/quitan ítems o se togglea el checkbox.
+async function _mpDescuentoRefresh() {
+    const wrap = document.getElementById('mp-descuento-wrap');
+    const det  = document.getElementById('mp-descuento-detalle');
+    const saveBtn = document.getElementById('btn-save-doc');
+    if (!wrap || !det) return;
+    if (!_mpDescuentoAplica()) {
+        wrap.style.display = 'none';
+        det.innerHTML = '';
+        // El saveBtn vuelve a su habilitación normal (controlada por renderDocItems).
+        return;
+    }
+    wrap.style.display = 'block';
+    const toggle = document.getElementById('mp-descuento-toggle');
+    const activo = !!(toggle && toggle.checked);
+    if (!activo) {
+        det.innerHTML = `<div style="color:var(--text3);font-style:italic">El descuento está desactivado. La entrada se guardará sin consumir MP en OT-Biodial.</div>`;
+        if (saveBtn) saveBtn.disabled = movDocItems.length === 0;
+        return;
+    }
+    det.innerHTML = `<div style="color:var(--text3)">Cargando fórmulas y stock de OT-Biodial…</div>`;
+    try {
+        await _otLoadData(true);
+    } catch (e) {
+        det.innerHTML = `<div style="color:var(--danger);font-weight:600">Error al leer OT-Biodial: ${e.message||e}</div>`;
+        if (saveBtn) saveBtn.disabled = true;
+        return;
+    }
+    const { requeridos, porGrupo, skipped } = _mpCalcRequeridos(movDocItems, _otFormulasCache);
+    const otStock = _otCalcStock(_otMovsCache);
+    const { plan, faltantes } = _mpPlanFEFO(requeridos, otStock);
+    // Resumen por grupo SKU+Lote (una fila por lote de concentrado, no por pallet)
+    const linHTML = porGrupo.map(g => {
+        const dblTag = g.factor === 2 ? ` <span style="background:rgba(217,119,6,.15);color:#B25E00;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:700">×2 (>1000 uds)</span>` : '';
+        const palletTag = g.indicesItems.length > 1 ? ` <span style="color:var(--text3);font-size:11px">(${g.indicesItems.length} pallets)</span>` : '';
+        const cons = g.consumos.map(c => {
+            const insumo = _otInsumosCache[c.skuMP];
+            const nombre = (insumo && insumo.descripcion) || c.skuMP;
+            return `<li>${c.skuMP} · ${nombre}: <strong>${_mpFmtQty(c.cantidad, c.unidad)}</strong></li>`;
+        }).join('');
+        return `<div style="margin-top:6px"><strong>${g.sku}</strong> · Lote ${g.lote||'—'} · ${g.qtyTotal} ud.${palletTag}${dblTag}
+            <ul style="margin:4px 0 0 18px;padding:0;color:var(--text2)">${cons}</ul></div>`;
+    }).join('');
+    const skHTML = skipped.length ? `<div style="margin-top:8px;color:#B25E00;font-weight:600">⚠ Sin fórmula en OT-Biodial — estas líneas NO descontarán MP: ${skipped.map(s => s.sku).join(', ')}</div>` : '';
+    // Plan de consumo FEFO (agrupado por MP)
+    const planPorMP = {};
+    plan.forEach(p => { (planPorMP[p.skuMP] = planPorMP[p.skuMP] || []).push(p); });
+    const planHTML = Object.keys(planPorMP).length
+        ? `<div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border)">
+            <div style="font-weight:700;color:var(--text);margin-bottom:4px">Plan de consumo FEFO en ${OT_BODEGA_MP}:</div>
+            ${Object.entries(planPorMP).map(([mp, parts]) => {
+                const insumo = _otInsumosCache[mp];
+                const nombre = (insumo && insumo.descripcion) || mp;
+                const totalReq = requeridos[mp] ? requeridos[mp].cantidad : 0;
+                const unidad = requeridos[mp] ? requeridos[mp].unidad : 'Kg';
+                const partsHTML = parts.map(p => `<li>Lote <strong>${p.loteMP||'—'}</strong>${p.vence ? ' (vence '+fmtDate(p.vence)+')' : ''} · ${p.ubicacion||'—'}: <strong>${_mpFmtQty(p.cantidad, p.unidad)}</strong></li>`).join('');
+                return `<div style="margin-top:4px">• ${mp} · ${nombre} · Total <strong>${_mpFmtQty(totalReq, unidad)}</strong>
+                    <ul style="margin:2px 0 0 18px;padding:0">${partsHTML}</ul></div>`;
+            }).join('')}
+        </div>` : '';
+    // Faltantes
+    if (faltantes.length) {
+        const falHTML = faltantes.map(f => {
+            const insumo = _otInsumosCache[f.skuMP];
+            const nombre = (insumo && insumo.descripcion) || f.skuMP;
+            return `<li><strong>${f.skuMP}</strong> · ${nombre}: requiere <strong>${_mpFmtQty(f.requerido, f.unidad)}</strong>, disponible <strong>${_mpFmtQty(f.disponible, f.unidad)}</strong>, faltan <strong style="color:var(--danger)">${_mpFmtQty(f.falta, f.unidad)}</strong></li>`;
+        }).join('');
+        det.innerHTML = linHTML + skHTML + `
+            <div style="margin-top:10px;padding:10px 12px;background:rgba(239,68,68,0.08);border:1px solid var(--danger);border-radius:6px;color:var(--danger)">
+                <strong>❌ Stock de MP insuficiente en ${OT_BODEGA_MP}.</strong> No se puede guardar esta entrada mientras falte stock de MP.
+                <ul style="margin:6px 0 0 18px;padding:0;color:var(--text)">${falHTML}</ul>
+                <div style="margin-top:6px;color:var(--text3);font-size:11px">Ingresá stock de MP en OT-Biodial o desactivá "Descontar MP" para guardar sin consumo.</div>
+            </div>`;
+        if (saveBtn) saveBtn.disabled = true;
+    } else {
+        det.innerHTML = linHTML + skHTML + planHTML + `
+            <div style="margin-top:8px;color:#107E3E;font-weight:600">✓ Stock suficiente. Al guardar se crearán los movimientos ConsumoOT en OT-Biodial.</div>`;
+        if (saveBtn) saveBtn.disabled = movDocItems.length === 0;
+    }
+}
+
+// Obtiene y reserva el siguiente correlativo CMK-YYYY-NNNNNN (transaction RTDB).
+async function _mpReservarCorrelativoCMK() {
+    const y = new Date().getFullYear();
+    const ref = db.ref(OT_CONTADOR_CMK(rootUid, y));
+    const res = await ref.transaction(cur => (cur || 0) + 1);
+    if (!res.committed) throw new Error('No se pudo asignar correlativo CMK');
+    const n = String(res.snapshot.val()).padStart(6, '0');
+    return `CMK-${y}-${n}`;
+}
+// ══════════════════════════════════════════════════════════════════════
+// FIN integración OT-Biodial (helpers)
+// ══════════════════════════════════════════════════════════════════════
 
 // ══════════════════════════════════════════════════════════════════
 // PRESENTACIÓN POR LOTE — CONCENTRADOS
